@@ -1,0 +1,74 @@
+%% 00 - Prepare and inventory the ten MP4 videos
+% Run this script first from MATLAB Editor.
+% Expected location: <project_root>/scripts/matlab/00_prepare_dataset.m
+
+clc; clear; close all;
+
+thisFile = mfilename('fullpath');
+matlabFolder = fileparts(thisFile);
+scriptsFolder = fileparts(matlabFolder);
+projectRoot = fileparts(scriptsFolder);
+
+inputFolder = fullfile(projectRoot, 'data', 'converted_mp4');
+resultsFolder = fullfile(projectRoot, 'results', 'summary');
+if ~exist(resultsFolder, 'dir'), mkdir(resultsFolder); end
+
+files = dir(fullfile(inputFolder, '*.mp4'));
+if isempty(files)
+    error('No MP4 files found in: %s', inputFolder);
+end
+
+fprintf('Project root: %s\n', projectRoot);
+fprintf('MP4 videos found: %d\n\n', numel(files));
+
+Video = strings(numel(files),1);
+FileName = strings(numel(files),1);
+Width = zeros(numel(files),1);
+Height = zeros(numel(files),1);
+FrameRate_FPS = zeros(numel(files),1);
+Duration_s = zeros(numel(files),1);
+FrameCount = zeros(numel(files),1);
+FileSize_MB = zeros(numel(files),1);
+FrameStride = zeros(numel(files),1);
+SelectedFrames_approx = zeros(numel(files),1);
+EffectiveSampleFPS = zeros(numel(files),1);
+
+for k = 1:numel(files)
+    filePath = fullfile(files(k).folder, files(k).name);
+    [~, baseName, ~] = fileparts(files(k).name);
+    reader = VideoReader(filePath);
+
+    % Count frames by decoding, rather than relying on an estimated NumFrames field.
+    count = 0;
+    while hasFrame(reader)
+        readFrame(reader);
+        count = count + 1;
+    end
+
+    fps = reader.FrameRate;
+    stride = max(1, round(fps/6)); % Paper setting: GOP = fps/6, approximately 6 selected frames/s.
+
+    Video(k) = string(baseName);
+    FileName(k) = string(files(k).name);
+    Width(k) = reader.Width;
+    Height(k) = reader.Height;
+    FrameRate_FPS(k) = fps;
+    Duration_s(k) = reader.Duration;
+    FrameCount(k) = count;
+    FileSize_MB(k) = files(k).bytes/(1024^2);
+    FrameStride(k) = stride;
+    SelectedFrames_approx(k) = numel(1:stride:count);
+    EffectiveSampleFPS(k) = fps/stride;
+
+    fprintf('%2d. %-35s %4d x %-4d | %8.3f FPS | %5d frames | stride %d | selected %d\n', ...
+        k, files(k).name, reader.Width, reader.Height, fps, count, stride, SelectedFrames_approx(k));
+end
+
+Inventory = table(Video, FileName, Width, Height, FrameRate_FPS, Duration_s, ...
+    FrameCount, FileSize_MB, FrameStride, SelectedFrames_approx, EffectiveSampleFPS);
+
+writetable(Inventory, fullfile(resultsFolder, 'dataset_inventory.csv'));
+save(fullfile(resultsFolder, 'dataset_inventory.mat'), 'Inventory', 'projectRoot');
+
+fprintf('\nSaved dataset inventory:\n%s\n', ...
+    fullfile(resultsFolder, 'dataset_inventory.csv'));

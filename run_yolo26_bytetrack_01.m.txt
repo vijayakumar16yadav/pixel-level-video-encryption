@@ -1,0 +1,62 @@
+%% 01 - Run YOLO26 instance segmentation + ByteTrack on the sampled frames
+% MATLAB orchestrates the run. Ultralytics YOLO26/ByteTrack inference is performed
+% by the small Python bridge because Ultralytics' official API is Python-based.
+
+clc; clear;
+
+thisFile = mfilename('fullpath');
+matlabFolder = fileparts(thisFile);
+projectRoot = fileparts(fileparts(matlabFolder));
+
+inventoryFile = fullfile(projectRoot, 'results', 'summary', 'dataset_inventory.csv');
+if ~isfile(inventoryFile)
+    error('Run 00_prepare_dataset.m first. Dataset inventory was not found.');
+end
+Inventory = readtable(inventoryFile);
+
+% Existing Python virtual environment used for the earlier YOLO26 project.
+pythonExe = 'D:\Users\acer\Documents\video_privacy_yolo_env\Scripts\python.exe';
+pythonBridge = fullfile(projectRoot, 'scripts', 'python', 'yolo26_bytetrack_bridge.py');
+inputFolder = fullfile(projectRoot, 'data', 'converted_mp4');
+outputRoot = fullfile(projectRoot, 'processing', 'yolo26_bytetrack');
+if ~exist(outputRoot, 'dir'), mkdir(outputRoot); end
+
+if ~isfile(pythonExe)
+    error(['Python executable not found: ' pythonExe newline ...
+        'Edit pythonExe in this script so it points to your existing video_privacy_yolo_env\Scripts\python.exe.']);
+end
+if ~isfile(pythonBridge)
+    error('Python bridge not found: %s', pythonBridge);
+end
+
+fprintf('YOLO26 model: yolo26n-seg.pt\n');
+fprintf('Tracker: ByteTrack\n');
+fprintf('Device: CPU\n');
+fprintf('Sampling target: approximately 6 frames per second (paper GOP = fps/6)\n\n');
+
+for k = 1:height(Inventory)
+    videoFile = char(Inventory.FileName(k));
+    inputVideo = fullfile(inputFolder, videoFile);
+    [~, videoName, ~] = fileparts(videoFile);
+    outputFolder = fullfile(outputRoot, videoName);
+    if ~exist(outputFolder, 'dir'), mkdir(outputFolder); end
+
+    fprintf('\n====================================================\n');
+    fprintf('Video %d/%d: %s\n', k, height(Inventory), videoFile);
+    fprintf('====================================================\n');
+
+    command = sprintf('"%s" "%s" --input "%s" --output "%s" --model "yolo26n-seg.pt" --device cpu --conf 0.25 --imgsz 640', ...
+        pythonExe, pythonBridge, inputVideo, outputFolder);
+    [status, commandOutput] = system(command);
+    fprintf('%s\n', commandOutput);
+
+    if status ~= 0
+        error('YOLO26/ByteTrack failed for %s. Read the Python error above.', videoFile);
+    end
+    if ~isfile(fullfile(outputFolder, 'detections.csv'))
+        error('Expected detections.csv was not created for %s.', videoFile);
+    end
+end
+
+fprintf('\nAll ten video inference runs have finished.\n');
+fprintf('Results folder: %s\n', outputRoot);

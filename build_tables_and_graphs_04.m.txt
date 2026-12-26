@@ -1,0 +1,419 @@
+
+%% 04 - Build paper-style summary tables and graphs
+% Ten-video experimental study
+%
+% This script:
+% 1. Reads dataset information.
+% 2. Reads per-frame encryption/decryption metrics.
+% 3. Reads YOLO26 and ByteTrack performance results.
+% 4. Calculates average metrics for each video.
+% 5. Creates a summary CSV and MAT file.
+% 6. Generates six graphs.
+%
+% IMPORTANT:
+% These are adapted experimental results, not an exact reproduction
+% of the paper's codec-controlled experiments.
+
+clc;
+clear;
+close all;
+
+%% STEP 1: FIND THE MAIN PROJECT FOLDER
+
+thisFile = mfilename('fullpath');
+matlabFolder = fileparts(thisFile);
+projectRoot = fileparts(fileparts(matlabFolder));
+
+fprintf('\n============================================\n');
+fprintf('   TEN-VIDEO EXPERIMENTAL RESULTS ANALYSIS\n');
+fprintf('============================================\n');
+
+fprintf('\nProject folder:\n%s\n', projectRoot);
+
+%% STEP 2: DEFINE INPUT AND OUTPUT FOLDERS
+
+inventoryFile = fullfile(projectRoot, ...
+    'results', 'summary', 'dataset_inventory.csv');
+
+perSequenceRoot = fullfile(projectRoot, ...
+    'results', 'per_sequence');
+
+summaryRoot = fullfile(projectRoot, ...
+    'results', 'summary');
+
+segmentationRoot = fullfile(projectRoot, ...
+    'processing', 'yolo26_bytetrack');
+
+if ~isfile(inventoryFile)
+    error('Dataset inventory file not found.');
+end
+
+if ~exist(summaryRoot, 'dir')
+    mkdir(summaryRoot);
+end
+
+%% STEP 3: READ DATASET INVENTORY
+
+Inventory = readtable(inventoryFile);
+
+n = height(Inventory);
+
+fprintf('\nNumber of videos: %d\n', n);
+
+%% STEP 4: CREATE VARIABLES FOR THE SUMMARY TABLE
+
+Video = strings(n,1);
+Resolution = strings(n,1);
+
+FPS = zeros(n,1);
+OriginalFrames = zeros(n,1);
+SelectedFrames = zeros(n,1);
+UniquePersonTracks = zeros(n,1);
+
+MeanProtectedPercent = nan(n,1);
+MeanExactYRecoveryPercent = nan(n,1);
+
+MeanEncROI_PSNR_dB = nan(n,1);
+MeanEncROI_SSIM = nan(n,1);
+
+MeanDecROI_PSNR_dB = nan(n,1);
+MeanDecROI_SSIM = nan(n,1);
+
+MeanDecFull_PSNR_dB = nan(n,1);
+MeanDecFull_SSIM = nan(n,1);
+
+MeanEncryptionTime_s = nan(n,1);
+MeanDecryptionTime_s = nan(n,1);
+
+MeanSegmentationInference_ms = nan(n,1);
+
+NPCR_OneBit_percent = nan(n,1);
+UACI_OneBit_percent = nan(n,1);
+
+%% STEP 5: READ RESULTS FOR EACH VIDEO
+
+fprintf('\nReading results for each video...\n');
+
+for k = 1:n
+
+    name = char(Inventory.Video(k));
+
+    fprintf('\nProcessing %s (%d/%d)\n', name, k, n);
+
+    % Basic video information
+
+    Video(k) = string(name);
+
+    Resolution(k) = sprintf('%dx%d', ...
+        Inventory.Width(k), Inventory.Height(k));
+
+    FPS(k) = Inventory.FrameRate_FPS(k);
+
+    OriginalFrames(k) = Inventory.FrameCount(k);
+
+    SelectedFrames(k) = Inventory.SelectedFrames_approx(k);
+
+    %% Read encryption and decryption metrics
+
+    metricFile = fullfile(perSequenceRoot, ...
+        name, 'per_frame_metrics.csv');
+
+    if isfile(metricFile)
+
+        M = readtable(metricFile);
+
+        MeanProtectedPercent(k) = ...
+            mean(M.ProtectedPercent, 'omitnan');
+
+        % Exact luminance recovery
+
+        MeanExactYRecoveryPercent(k) = ...
+            mean(M.ExactYRecoveryPercent, 'omitnan');
+
+        % Encryption quality
+
+        MeanEncROI_PSNR_dB(k) = ...
+            mean(M.EncROI_PSNR_dB, 'omitnan');
+
+        MeanEncROI_SSIM(k) = ...
+            mean(M.EncROI_SSIM, 'omitnan');
+
+        % Decryption quality
+
+        MeanDecROI_PSNR_dB(k) = ...
+            mean(M.DecROI_PSNR_dB, 'omitnan');
+
+        MeanDecROI_SSIM(k) = ...
+            mean(M.DecROI_SSIM, 'omitnan');
+
+        MeanDecFull_PSNR_dB(k) = ...
+            mean(M.DecFull_PSNR_dB, 'omitnan');
+
+        MeanDecFull_SSIM(k) = ...
+            mean(M.DecFull_SSIM, 'omitnan');
+
+        % Processing time
+
+        MeanEncryptionTime_s(k) = ...
+            mean(M.EncryptTime_s, 'omitnan');
+
+        MeanDecryptionTime_s(k) = ...
+            mean(M.DecryptTime_s, 'omitnan');
+
+        % One-bit key sensitivity
+
+        NPCR_OneBit_percent(k) = ...
+            mean(M.NPCR_OneBit_percent, 'omitnan');
+
+        UACI_OneBit_percent(k) = ...
+            mean(M.UACI_OneBit_percent, 'omitnan');
+
+    else
+
+        warning('Metric file not found for %s.', name);
+
+    end
+
+    %% Read YOLO26 and ByteTrack results
+
+    segFile = fullfile(segmentationRoot, ...
+        name, 'run_summary.csv');
+
+    if isfile(segFile)
+
+        S = readtable(segFile);
+
+        UniquePersonTracks(k) = ...
+            S.unique_track_ids_including_fallback(1);
+
+        MeanSegmentationInference_ms(k) = ...
+            S.mean_inference_ms_per_sample(1);
+
+    else
+
+        warning('Segmentation summary not found for %s.', name);
+
+    end
+
+end
+
+%% STEP 6: CREATE THE FINAL SUMMARY TABLE
+
+PaperStyleSummary = table( ...
+    Video, ...
+    Resolution, ...
+    FPS, ...
+    OriginalFrames, ...
+    SelectedFrames, ...
+    UniquePersonTracks, ...
+    MeanProtectedPercent, ...
+    MeanExactYRecoveryPercent, ...
+    MeanEncROI_PSNR_dB, ...
+    MeanEncROI_SSIM, ...
+    MeanDecROI_PSNR_dB, ...
+    MeanDecROI_SSIM, ...
+    MeanDecFull_PSNR_dB, ...
+    MeanDecFull_SSIM, ...
+    MeanEncryptionTime_s, ...
+    MeanDecryptionTime_s, ...
+    MeanSegmentationInference_ms, ...
+    NPCR_OneBit_percent, ...
+    UACI_OneBit_percent);
+
+%% STEP 7: SAVE THE SUMMARY TABLE
+
+summaryCSV = fullfile(summaryRoot, ...
+    'paper_style_summary.csv');
+
+summaryMAT = fullfile(summaryRoot, ...
+    'paper_style_summary.mat');
+
+writetable(PaperStyleSummary, summaryCSV);
+
+save(summaryMAT, 'PaperStyleSummary');
+
+fprintf('\nSummary table saved successfully.\n');
+
+%% STEP 8: FIGURE 1 - ENCRYPTED VS DECRYPTED ROI PSNR
+
+f = figure('Color','w', ...
+    'Position',[100 100 1250 600]);
+
+bar(categorical(Video), ...
+    [MeanEncROI_PSNR_dB MeanDecROI_PSNR_dB]);
+
+ylabel('PSNR (dB)');
+
+title('ROI PSNR: Encrypted vs Decrypted');
+
+legend('Encrypted ROI', ...
+       'Decrypted ROI', ...
+       'Location','best');
+
+grid on;
+xtickangle(25);
+
+exportgraphics(f, ...
+    fullfile(summaryRoot,'fig1_roi_psnr.png'), ...
+    'Resolution',180);
+
+%% STEP 9: FIGURE 2 - ENCRYPTED VS DECRYPTED ROI SSIM
+
+f = figure('Color','w', ...
+    'Position',[100 100 1250 600]);
+
+bar(categorical(Video), ...
+    [MeanEncROI_SSIM MeanDecROI_SSIM]);
+
+ylabel('SSIM');
+
+title('ROI SSIM: Encrypted vs Decrypted');
+
+legend('Encrypted ROI', ...
+       'Decrypted ROI', ...
+       'Location','best');
+
+grid on;
+xtickangle(25);
+
+exportgraphics(f, ...
+    fullfile(summaryRoot,'fig2_roi_ssim.png'), ...
+    'Resolution',180);
+
+%% STEP 10: FIGURE 3 - PROTECTED PIXEL PERCENTAGE
+
+f = figure('Color','w', ...
+    'Position',[100 100 1250 600]);
+
+bar(categorical(Video), MeanProtectedPercent);
+
+ylabel('Protected pixels (%)');
+
+title('Average Person-Mask Coverage by Video');
+
+grid on;
+xtickangle(25);
+
+exportgraphics(f, ...
+    fullfile(summaryRoot,'fig3_protected_pixel_percentage.png'), ...
+    'Resolution',180);
+
+%% STEP 11: FIGURE 4 - PROCESSING TIME
+
+f = figure('Color','w', ...
+    'Position',[100 100 1250 600]);
+
+bar(categorical(Video), ...
+    [MeanSegmentationInference_ms ...
+     1000*MeanEncryptionTime_s]);
+
+ylabel('Time (ms/sample)');
+
+title('YOLO26 Inference and MATLAB Encryption Time');
+
+legend('YOLO26 Inference', ...
+       'MATLAB Encryption', ...
+       'Location','best');
+
+grid on;
+xtickangle(25);
+
+exportgraphics(f, ...
+    fullfile(summaryRoot,'fig4_processing_time.png'), ...
+    'Resolution',180);
+
+%% STEP 12: FIGURE 5 - ONE-BIT KEY SENSITIVITY
+
+f = figure('Color','w', ...
+    'Position',[100 100 1250 600]);
+
+bar(categorical(Video), ...
+    [NPCR_OneBit_percent UACI_OneBit_percent]);
+
+ylabel('Percentage (%)');
+
+title('One-Bit Key Sensitivity: NPCR and UACI');
+
+legend('NPCR', ...
+       'UACI', ...
+       'Location','best');
+
+grid on;
+xtickangle(25);
+
+exportgraphics(f, ...
+    fullfile(summaryRoot,'fig5_key_sensitivity.png'), ...
+    'Resolution',180);
+
+%% STEP 13: FIGURE 6 - EXACT Y-CHANNEL RECOVERY
+
+f = figure('Color','w', ...
+    'Position',[100 100 1250 600]);
+
+bar(categorical(Video), MeanExactYRecoveryPercent);
+
+ylabel('Exact Y-Channel Recovery (%)');
+
+title('Exact Luminance Recovery After Decryption');
+
+ylim([0 105]);
+
+grid on;
+xtickangle(25);
+
+exportgraphics(f, ...
+    fullfile(summaryRoot,'fig6_exact_y_recovery.png'), ...
+    'Resolution',180);
+
+%% STEP 14: DISPLAY THE FINAL RESULTS
+
+fprintf('\n============================================\n');
+fprintf('          FINAL SUMMARY TABLE\n');
+fprintf('============================================\n\n');
+
+disp(PaperStyleSummary);
+
+%% STEP 15: DISPLAY OVERALL AVERAGES
+
+fprintf('\n============================================\n');
+fprintf('          OVERALL EXPERIMENTAL AVERAGES\n');
+fprintf('============================================\n');
+
+fprintf('Average protected pixels       : %.4f%%\n', ...
+    mean(MeanProtectedPercent, 'omitnan'));
+
+fprintf('Average exact Y recovery       : %.4f%%\n', ...
+    mean(MeanExactYRecoveryPercent, 'omitnan'));
+
+fprintf('Average encrypted ROI PSNR     : %.4f dB\n', ...
+    mean(MeanEncROI_PSNR_dB, 'omitnan'));
+
+fprintf('Average decrypted ROI PSNR     : %.4f dB\n', ...
+    mean(MeanDecROI_PSNR_dB, 'omitnan'));
+
+fprintf('Average NPCR                   : %.4f%%\n', ...
+    mean(NPCR_OneBit_percent, 'omitnan'));
+
+fprintf('Average UACI                   : %.4f%%\n', ...
+    mean(UACI_OneBit_percent, 'omitnan'));
+
+fprintf('Average YOLO26 inference time  : %.4f ms\n', ...
+    mean(MeanSegmentationInference_ms, 'omitnan'));
+
+%% STEP 16: FINAL MESSAGE
+
+fprintf('\n============================================\n');
+fprintf('       EXPERIMENTAL ANALYSIS COMPLETED\n');
+fprintf('============================================\n');
+
+fprintf('\nSummary CSV:\n%s\n', summaryCSV);
+
+fprintf('\nSummary MAT:\n%s\n', summaryMAT);
+
+fprintf('\nSix graphs saved in:\n%s\n', summaryRoot);
+
+fprintf(['\nNOTE: These are adapted dataset results. ' ...
+    'They are not directly numerically comparable ' ...
+    'to the paper''s QP-controlled HEVC/H.264 results.\n']);
+
+fprintf('\nAll available results processed successfully.\n');

@@ -1,0 +1,91 @@
+%% 02 - Verify YOLO26 masks and ByteTrack results; create a montage/table
+clc; clear; close all;
+
+thisFile = mfilename('fullpath');
+matlabFolder = fileparts(thisFile);
+projectRoot = fileparts(fileparts(matlabFolder));
+
+inventoryFile = fullfile(projectRoot, 'results', 'summary', 'dataset_inventory.csv');
+Inventory = readtable(inventoryFile);
+yoloRoot = fullfile(projectRoot, 'processing', 'yolo26_bytetrack');
+summaryRoot = fullfile(projectRoot, 'results', 'summary');
+if ~exist(summaryRoot, 'dir'), mkdir(summaryRoot); end
+
+Video = strings(height(Inventory),1);
+SampledFrames = zeros(height(Inventory),1);
+DetectionInstances = zeros(height(Inventory),1);
+UniqueTrackIDs = zeros(height(Inventory),1);
+FallbackTrackRows = zeros(height(Inventory),1);
+MeanProtectedPixelPct = zeros(height(Inventory),1);
+MeanInference_ms = zeros(height(Inventory),1);
+
+fig = figure('Color','w','Position',[60 60 1500 650]);
+tiledlayout(2,5,'Padding','compact','TileSpacing','compact');
+
+for k = 1:height(Inventory)
+    videoName = char(Inventory.Video(k));
+    resultFolder = fullfile(yoloRoot, videoName);
+    framesFolder = fullfile(resultFolder, 'sample_frames');
+    masksFolder = fullfile(resultFolder, 'label_masks');
+    detectionsFile = fullfile(resultFolder, 'detections.csv');
+    summaryFile = fullfile(resultFolder, 'run_summary.csv');
+
+    if ~isfile(detectionsFile) || ~isfile(summaryFile)
+        error('Missing YOLO results for %s. Run 01_run_yolo26_bytetrack.m first.', videoName);
+    end
+
+    D = readtable(detectionsFile);
+    S = readtable(summaryFile);
+    frameFiles = dir(fullfile(framesFolder, 'frame_*.png'));
+    maskFiles = dir(fullfile(masksFolder, 'frame_*.png'));
+
+    Video(k) = string(videoName);
+    SampledFrames(k) = numel(frameFiles);
+    DetectionInstances(k) = height(D);
+    if isempty(D)
+        UniqueTrackIDs(k) = 0;
+        FallbackTrackRows(k) = 0;
+    else
+        UniqueTrackIDs(k) = numel(unique(D.track_id));
+        FallbackTrackRows(k) = sum(D.track_id_is_fallback ~= 0);
+    end
+    MeanInference_ms(k) = S.mean_inference_ms_per_sample(1);
+
+    coverages = zeros(numel(maskFiles),1);
+    for j = 1:numel(maskFiles)
+        labelImage = imread(fullfile(maskFiles(j).folder, maskFiles(j).name));
+        coverages(j) = 100 * nnz(labelImage > 0) / numel(labelImage);
+    end
+    if ~isempty(coverages)
+        MeanProtectedPixelPct(k) = mean(coverages);
+    end
+
+    % Visual check of the first sampled frame: green tint marks segmented people.
+    nexttile;
+    if ~isempty(frameFiles) && ~isempty(maskFiles)
+        rgb = imread(fullfile(framesFolder, 'frame_000001.png'));
+        labels = imread(fullfile(masksFolder, 'frame_000001.png'));
+        mask = labels > 0;
+        rgb2 = rgb;
+        g = rgb2(:,:,2);
+        g(mask) = uint8(max(double(g(mask)), 190));
+        rgb2(:,:,2) = g;
+        imshow(rgb2);
+        title(strrep(videoName,'_',' '),'Interpreter','none','FontSize',8);
+    else
+        axis off;
+        title([videoName ' (no frames)'],'Interpreter','none');
+    end
+end
+
+montagePath = fullfile(summaryRoot, 'segmentation_tracking_montage.png');
+exportgraphics(fig, montagePath, 'Resolution', 160);
+
+SegmentationSummary = table(Video, SampledFrames, DetectionInstances, UniqueTrackIDs, ...
+    FallbackTrackRows, MeanProtectedPixelPct, MeanInference_ms);
+writetable(SegmentationSummary, fullfile(summaryRoot, 'segmentation_summary.csv'));
+
+fprintf('\nYOLO26 + ByteTrack verification complete.\n');
+disp(SegmentationSummary);
+fprintf('Montage: %s\n', montagePath);
+fprintf('Summary: %s\n', fullfile(summaryRoot, 'segmentation_summary.csv'));

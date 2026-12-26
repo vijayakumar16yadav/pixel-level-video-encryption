@@ -1,0 +1,271 @@
+ %% 03 - Paper-inspired quadruple pixel encryption and authorized decryption
+% Encryption acts on the Y (luminance) channel inside each tracked person mask.
+% Four independent 5-parameter key sets are assigned to each ByteTrack ID.
+
+clc; clear; close all;
+rng('shuffle');
+
+thisFile = mfilename('fullpath');
+matlabFolder = fileparts(thisFile);
+projectRoot = fileparts(fileparts(matlabFolder));
+
+Inventory = readtable(fullfile(projectRoot, 'results', 'summary', 'dataset_inventory.csv'));
+yoloRoot = fullfile(projectRoot, 'processing', 'yolo26_bytetrack');
+outputsRoot = fullfile(projectRoot, 'outputs');
+privateKeyRoot = fullfile(projectRoot, 'private_keys');
+resultsRoot = fullfile(projectRoot, 'results', 'per_sequence');
+if ~exist(privateKeyRoot, 'dir'), mkdir(privateKeyRoot); end
+if ~exist(resultsRoot, 'dir'), mkdir(resultsRoot); end
+
+for v = 1:height(Inventory)
+    videoName = char(Inventory.Video(v));
+    fprintf('\n====================================================\n');
+    fprintf('Encrypting/decrypting: %s (%d/%d)\n', videoName, v, height(Inventory));
+    fprintf('====================================================\n');
+
+    resultFolder = fullfile(yoloRoot, videoName);
+    framesFolder = fullfile(resultFolder, 'sample_frames');
+    masksFolder = fullfile(resultFolder, 'label_masks');
+    detections = readtable(fullfile(resultFolder, 'detections.csv'));
+    frameFiles = dir(fullfile(framesFolder, 'frame_*.png'));
+    numSamples = numel(frameFiles);
+    if numSamples == 0
+        warning('No sampled frames for %s; skipping.', videoName);
+        continue;
+    end
+
+    if isempty(detections)
+        uniqueTrackIDs = zeros(0,1);
+    else
+        uniqueTrackIDs = unique(double(detections.track_id), 'stable');
+    end
+
+    % Algorithm 1: four sets of five independent odd values in [1,255] per instance.
+    trackKeys = zeros(numel(uniqueTrackIDs), 4, 5, 'uint8');
+    for t = 1:numel(uniqueTrackIDs)
+        trackKeys(t,:,:) = uint8(2*randi([0,127],4,5) + 1);
+    end
+
+    encFolder = fullfile(outputsRoot, 'encrypted_frames', videoName);
+    decFolder = fullfile(outputsRoot, 'decrypted_frames', videoName);
+    refFolder = fullfile(outputsRoot, 'reference_maps', videoName);
+    videoFolder = fullfile(outputsRoot, 'videos', videoName);
+    if ~exist(encFolder,'dir'), mkdir(encFolder); end
+    if ~exist(decFolder,'dir'), mkdir(decFolder); end
+    if ~exist(refFolder,'dir'), mkdir(refFolder); end
+    if ~exist(videoFolder,'dir'), mkdir(videoFolder); end
+
+    effectiveFPS = Inventory.EffectiveSampleFPS(v);
+    encWriter = VideoWriter(fullfile(videoFolder, [videoName '_encrypted_sampled.mp4']), 'MPEG-4');
+    decWriter = VideoWriter(fullfile(videoFolder, [videoName '_decrypted_sampled.mp4']), 'MPEG-4');
+    encWriter.FrameRate = effectiveFPS; encWriter.Quality = 100;
+    decWriter.FrameRate = effectiveFPS; decWriter.Quality = 100;
+    open(encWriter); open(decWriter);
+
+    metrics = struct('Video',{},'SampleIndex',{},'SourceFrameIndex',{}, ...
+        'PersonCount',{},'ProtectedPercent',{},'EncROI_PSNR_dB',{},'EncROI_SSIM',{}, ...
+        'DecROI_PSNR_dB',{},'DecROI_SSIM',{},'DecFull_PSNR_dB',{},'DecFull_SSIM',{}, ...
+        'EncryptTime_s',{},'DecryptTime_s',{},'ExactYRecoveryPercent',{}, ...
+        'NPCR_OneBit_percent',{},'UACI_OneBit_percent',{});
+    npcrDone = false;
+
+    for s = 1:numSamples
+        frameName = sprintf('frame_%06d.png', s);
+        rgb = imread(fullfile(framesFolder, frameName));
+        labels = imread(fullfile(masksFolder, frameName));
+        if ndims(rgb) ~= 3 || size(rgb,3) ~= 3
+            error('Expected RGB frame: %s', fullfile(framesFolder,frameName));
+        end
+        if ~isequal(size(labels,1),size(rgb,1)) || ~isequal(size(labels,2),size(rgb,2))
+            error('Frame/mask dimension mismatch in %s, sample %d.', videoName, s);
+        end
+
+        ycbcr = rgb2ycbcr(rgb);
+        originalY = ycbcr(:,:,1);
+        Cb = ycbcr(:,:,2);
+        Cr = ycbcr(:,:,3);
+        encryptedY = originalY;
+        referenceMap = zeros(size(originalY), 'uint8');
+        unionMask = false(size(originalY));
+
+        detRows = find(double(detections.sample_index) == s);
+        encryptTimer = tic;
+        for q = 1:numel(detRows)
+            d = detRows(q);
+            localLabel = uint16(detections.local_label(d));
+            trackID = double(detections.track_id(d));
+            mask = (labels == localLabel);
+            if ~any(mask(:)), continue; end
+            keyIndex = find(uniqueTrackIDs == trackID, 1);
+            if isempty(keyIndex), error('No key found for track ID %.0f.', trackID); end
+
+            currentKeys = squeeze(trackKeys(keyIndex,:,:));
+            encryptedY = localPaperTransform(encryptedY, mask, currentKeys, 'encrypt');
+            referenceValue = uint8(floor( ...
+                256 * keyIndex / (numel(uniqueTrackIDs) + 1)));
+
+            referenceMap(mask) = referenceValue;
+            unionMask = unionMask | mask;
+
+            % One-bit key sensitivity test on the first protected instance only.
+            if ~npcrDone && s == 1
+                perturbedKeys = currentKeys;
+                perturbedKeys(1,1) = bitxor(perturbedKeys(1,1), uint8(2));
+                cipher1 = localPaperTransform(originalY, mask, currentKeys, 'encrypt');
+                cipher2 = localPaperTransform(originalY, mask, perturbedKeys, 'encrypt');
+                a = double(cipher1(mask));
+                b = double(cipher2(mask));
+                npcrValue = 100 * mean(a ~= b);
+                uaciValue = 100 * mean(abs(a-b)) / 255;
+                npcrDone = true;
+            end
+        end
+        encryptTime = toc(encryptTimer);
+
+        encryptedRGB = ycbcr2rgb(cat(3, encryptedY, Cb, Cr));
+        imwrite(encryptedRGB, fullfile(encFolder, frameName));
+        imwrite(referenceMap, fullfile(refFolder, frameName));
+        writeVideo(encWriter, encryptedRGB);
+
+        decryptTimer = tic;
+        decryptedY = encryptedY;
+        for q = 1:numel(detRows)
+            d = detRows(q);
+            localLabel = uint16(detections.local_label(d));
+            trackID = double(detections.track_id(d));
+            mask = (labels == localLabel);
+            if ~any(mask(:)), continue; end
+            keyIndex = find(uniqueTrackIDs == trackID, 1);
+            currentKeys = squeeze(trackKeys(keyIndex,:,:));
+            decryptedY = localPaperTransform(decryptedY, mask, currentKeys, 'decrypt');
+        end
+        decryptTime = toc(decryptTimer);
+
+        decryptedRGB = ycbcr2rgb(cat(3, decryptedY, Cb, Cr));
+        imwrite(decryptedRGB, fullfile(decFolder, frameName));
+        writeVideo(decWriter, decryptedRGB);
+
+        if any(unionMask(:))
+            encROI_PSNR = localPSNR(double(rgb(repmat(unionMask,[1 1 3]))), ...
+                double(encryptedRGB(repmat(unionMask,[1 1 3]))));
+            decROI_PSNR = localPSNR(double(rgb(repmat(unionMask,[1 1 3]))), ...
+                double(decryptedRGB(repmat(unionMask,[1 1 3]))));
+            encROI_SSIM = localROI_SSIM(originalY, encryptedY, unionMask);
+            decROI_SSIM = localROI_SSIM(originalY, decryptedY, unionMask);
+            exactRecovery = 100 * mean(originalY(unionMask) == decryptedY(unionMask));
+        else
+            encROI_PSNR = NaN; decROI_PSNR = NaN;
+            encROI_SSIM = NaN; decROI_SSIM = NaN; exactRecovery = NaN;
+        end
+
+        decFullPSNR = localPSNR(double(rgb(:)), double(decryptedRGB(:)));
+        decFullSSIM = localGlobalSSIM(double(originalY(:)), double(decryptedY(:)));
+        encRegionSSIM = encROI_SSIM;
+        if npcrDone && s == 1
+            rowNPCR = npcrValue; rowUACI = uaciValue;
+        else
+            rowNPCR = NaN; rowUACI = NaN;
+        end
+
+        metrics(end+1) = struct( ...
+            'Video', string(videoName), ...
+            'SampleIndex', s, ...
+            'SourceFrameIndex', localSourceFrameIndex(detections, s), ...
+            'PersonCount', numel(detRows), ...
+            'ProtectedPercent', 100*nnz(unionMask)/numel(unionMask), ...
+            'EncROI_PSNR_dB', encROI_PSNR, ...
+            'EncROI_SSIM', encRegionSSIM, ...
+            'DecROI_PSNR_dB', decROI_PSNR, ...
+            'DecROI_SSIM', decROI_SSIM, ...
+            'DecFull_PSNR_dB', decFullPSNR, ...
+            'DecFull_SSIM', decFullSSIM, ...
+            'EncryptTime_s', encryptTime, ...
+            'DecryptTime_s', decryptTime, ...
+            'ExactYRecoveryPercent', exactRecovery, ...
+            'NPCR_OneBit_percent', rowNPCR, ...
+            'UACI_OneBit_percent', rowUACI);
+
+        if mod(s,50)==0 || s==numSamples
+            fprintf('%s: processed %d/%d sampled frames\n', videoName, s, numSamples);
+        end
+    end
+
+    close(encWriter); close(decWriter);
+    keyFile = fullfile(privateKeyRoot, [videoName '_private_keys.mat']);
+    save(keyFile, 'uniqueTrackIDs', 'trackKeys', '-v7.3');
+
+    perVideoFolder = fullfile(resultsRoot, videoName);
+    if ~exist(perVideoFolder,'dir'), mkdir(perVideoFolder); end
+    PerFrameMetrics = struct2table(metrics);
+    writetable(PerFrameMetrics, fullfile(perVideoFolder, 'per_frame_metrics.csv'));
+    save(fullfile(perVideoFolder, 'per_frame_metrics.mat'), 'PerFrameMetrics');
+
+    fprintf('Saved encrypted/decrypted videos and metrics for %s.\n', videoName);
+end
+
+fprintf('\nEncryption and decryption completed for all available videos.\n');
+fprintf('Private keys are stored separately in: %s\n', privateKeyRoot);
+fprintf('Do not publish private_keys or original videos to GitHub.\n');
+
+%% Local functions
+function outputY = localPaperTransform(inputY, mask, keys, operation)
+    outputY = inputY;
+    if ~any(mask(:)), return; end
+    [rows, cols] = find(mask);
+    rows = double(rows)-1; % paper uses zero-based pixel coordinates
+    cols = double(cols)-1;
+    values = double(inputY(mask));
+
+    if strcmpi(operation,'encrypt')
+        stages = 1:4;
+    else
+        stages = 4:-1:1;
+    end
+
+    for stage = stages
+        k = double(keys(stage,:));
+        x = mod(k(2).*rows-k(3),256);
+        y = mod(k(4).*cols-k(5),256);
+        keyMask = mod(k(1).*(mod(x.^2,256)+mod(y.^2,256)),256);
+        values = mod(keyMask-values,256);
+    end
+    outputY(mask) = uint8(values);
+end
+
+function value = localPSNR(a,b)
+    if isempty(a), value=NaN; return; end
+    mse = mean((a(:)-b(:)).^2);
+    if mse == 0, value=Inf; else, value=10*log10(255^2/mse); end
+end
+
+function value = localROI_SSIM(A,B,mask)
+    if ~any(mask(:)), value=NaN; return; end
+    if exist('ssim','file') == 2
+        try
+            [~,map] = ssim(B,A);
+            value = mean(map(mask),'omitnan');
+            return;
+        catch
+        end
+    end
+    value = localGlobalSSIM(double(A(mask)), double(B(mask)));
+end
+
+function value = localGlobalSSIM(a,b)
+    a = double(a(:)); b = double(b(:));
+    if isempty(a), value=NaN; return; end
+    C1=(0.01*255)^2; C2=(0.03*255)^2;
+    ma=mean(a); mb=mean(b);
+    va=var(a,1); vb=var(b,1);
+    covar=mean((a-ma).*(b-mb));
+    value=((2*ma*mb+C1)*(2*covar+C2))/((ma^2+mb^2+C1)*(va+vb+C2));
+end
+
+function frameIndex = localSourceFrameIndex(detections, sampleIndex)
+    rows = find(double(detections.sample_index)==sampleIndex,1);
+    if isempty(rows)
+        frameIndex = NaN;
+    else
+        frameIndex = double(detections.source_frame_index(rows));
+    end
+end

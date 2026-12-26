@@ -1,0 +1,162 @@
+
+clc;
+clear;
+close all;
+
+% Find project root
+thisFile = mfilename('fullpath');
+matlabFolder = fileparts(thisFile);
+projectRoot = fileparts(fileparts(matlabFolder));
+
+inventoryFile = fullfile(projectRoot, ...
+    'results', 'summary', 'dataset_inventory.csv');
+
+Inventory = readtable(inventoryFile);
+
+yoloRoot = fullfile(projectRoot, ...
+    'processing', 'yolo26_bytetrack');
+
+summaryRoot = fullfile(projectRoot, 'results', 'summary');
+
+if ~exist(summaryRoot, 'dir')
+    mkdir(summaryRoot);
+end
+
+% Create a montage of actual segmentation overlays
+fig = figure('Color','w','Position',[50 50 1500 700]);
+tiledlayout(2,5,'Padding','compact','TileSpacing','compact');
+
+fprintf('\nMASK VISUALIZATION\n');
+
+for k = 1:height(Inventory)
+
+    videoName = char(Inventory.Video(k));
+
+    resultFolder = fullfile(yoloRoot, videoName);
+
+    framesFolder = fullfile(resultFolder, 'sample_frames');
+    masksFolder = fullfile(resultFolder, 'label_masks');
+
+    visibleFolder = fullfile(resultFolder, 'label_masks_visible');
+    coloredFolder = fullfile(resultFolder, 'label_masks_colored');
+
+    if ~exist(visibleFolder,'dir')
+        mkdir(visibleFolder);
+    end
+
+    if ~exist(coloredFolder,'dir')
+        mkdir(coloredFolder);
+    end
+
+    maskFiles = dir(fullfile(masksFolder, 'frame_*.png'));
+    [~, order] = sort({maskFiles.name});
+    maskFiles = maskFiles(order);
+
+    totalPixels = 0;
+    protectedPixels = 0;
+    previewCreated = false;
+
+    for j = 1:numel(maskFiles)
+
+        filename = maskFiles(j).name;
+
+        % Read original instance-label mask
+        labelImage = imread(fullfile(masksFolder, filename));
+
+        if ndims(labelImage) == 3
+            labelImage = labelImage(:,:,1);
+        end
+
+        personMask = labelImage > 0;
+
+        totalPixels = totalPixels + numel(personMask);
+        protectedPixels = protectedPixels + nnz(personMask);
+
+        % 1. Create clearly visible binary mask
+        binaryMask = uint8(personMask) * 255;
+
+        imwrite(binaryMask, ...
+            fullfile(visibleFolder, filename));
+
+        % 2. Create different colours for different instances
+        instanceIDs = unique(labelImage(:));
+        instanceIDs(instanceIDs == 0) = [];
+
+        colorMask = zeros( ...
+            size(labelImage,1), size(labelImage,2), 3, 'uint8');
+
+        palette = hsv(max(1,numel(instanceIDs)));
+
+        for q = 1:numel(instanceIDs)
+
+            currentMask = labelImage == instanceIDs(q);
+
+            for channel = 1:3
+
+                layer = colorMask(:,:,channel);
+
+                layer(currentMask) = ...
+                    uint8(round(255 * palette(q,channel)));
+
+                colorMask(:,:,channel) = layer;
+
+            end
+        end
+
+        imwrite(colorMask, ...
+            fullfile(coloredFolder, filename));
+
+        % 3. Create first non-empty overlay for each video
+        if ~previewCreated && any(personMask(:))
+
+            frame = imread(fullfile(framesFolder, filename));
+
+            if size(frame,3) == 1
+                frame = repmat(frame,[1 1 3]);
+            end
+
+            overlay = frame;
+
+            for channel = 1:3
+
+                originalLayer = double(frame(:,:,channel));
+                colorLayer = double(colorMask(:,:,channel));
+
+                originalLayer(personMask) = ...
+                    0.35 * originalLayer(personMask) + ...
+                    0.65 * colorLayer(personMask);
+
+                overlay(:,:,channel) = ...
+                    uint8(round(originalLayer));
+
+            end
+
+            imwrite(overlay, ...
+                fullfile(resultFolder, 'mask_overlay_preview.png'));
+
+            nexttile;
+            imshow(overlay);
+            title(strrep(videoName,'_',' '), ...
+                'Interpreter','none','FontSize',8);
+
+            previewCreated = true;
+        end
+    end
+
+    coverage = 100 * protectedPixels / max(1,totalPixels);
+
+    fprintf('%s: %d masks | %.2f%% protected pixels\n', ...
+        videoName, numel(maskFiles), coverage);
+
+end
+
+% Save montage
+montageFile = fullfile(summaryRoot, ...
+    'mask_visibility_montage.png');
+
+exportgraphics(fig, montageFile, 'Resolution', 160);
+
+close(fig);
+
+fprintf('\nMask visualization completed.\n');
+fprintf('Montage saved: %s\n', montageFile);
