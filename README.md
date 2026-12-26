@@ -4,6 +4,8 @@ This project processes sampled video frames, segments and tracks people, then en
 
 The supplied MATLAB scripts show a MATLAB-led workflow with YOLO26 instance segmentation and ByteTrack inference delegated to a Python bridge. The Python bridge itself was not among the supplied files, so the inference step cannot run from these files alone.
 
+A separate full-frame, single-video workflow is also supplied; see the section below. The dataset workflow described first still requires its original Python bridge.
+
 ## What the project does
 
 1. Reads MP4 files and creates a dataset inventory.
@@ -304,3 +306,68 @@ No measured results are included in this README. Run the scripts to generate val
 - **`detections.csv` missing**: Check the bridge output and ensure it writes a file to the per-video output directory expected by MATLAB.
 - **Encryption errors about missing fields or masks**: Confirm that the bridge’s detection columns and generated label-mask files match the names and fields expected by `step_03_encrypt_decrypt_all.m`.
 - **Missing files in the summary step**: Run the inference and encryption steps first, and verify `run_summary.csv` and `per_frame_metrics.csv` exist for each video.
+
+
+## Separate Full-Frame Video Workflow
+
+The files below describe a second workflow for processing one video at its full decoded frame rate. It starts from `input_video.mp4`, extracts PNG frames, segments people with YOLO26 and ByteTrack, then encrypts and decrypts the masked luminance pixels. It is separate from the earlier dataset workflow, which reads MP4 files from `data/converted_mp4/`, samples frames at approximately six frames per second, and expects a MATLAB-to-Python bridge.
+
+Keep the two workflows’ inputs, output folders, and results distinct. The scripts described here do not replace or directly plug into the earlier dataset scripts.
+
+### Files in this workflow
+
+| File | Purpose |
+| --- | --- |
+| `extract_frames.m.txt` | Reads `input_video.mp4` from MATLAB’s current folder and saves every readable frame as `extracted_frames/frame_0001.png`, and so on. |
+| `yolo_person_segmentation_tracking.py` | Processes the extracted frames in numeric order using Ultralytics YOLO tracking, ByteTrack, CPU inference, image size 640, confidence threshold 0.25, and person class 0. It writes combined privacy masks, per-person instance masks, annotated previews and video, CSV summaries, and a parameters summary under `yolo_segmentation_results/`. |
+| `preprocessing_baseline.m.txt` | Reports video metadata, visualizes YCbCr channels, measures RGB-to-YCbCr-to-RGB round-trip differences, calculates full-video luminance statistics, and demonstrates a grayscale threshold mask. The script explicitly says the threshold mask is not a valid person/privacy mask and performs no encryption. |
+| `frame_variation_analysis.m.txt` | Calculates grayscale mean absolute difference between consecutive frames of `input_video.mp4`; saves data and a plot under `preprocessing_results/`. This is a standalone analysis script. |
+| `feature_extraction.m.txt` | Processes the extracted frames and calculates Y, Cb, Cr, Sobel gradient magnitude, 5-by-5 local standard deviation, and absolute frame-to-frame Y difference. It saves per-frame statistics and sample visualizations, but does not save all full-resolution feature maps or use them in encryption. |
+| `full_video_encryption.m.txt` | V1 encryption. Applies a four-stage modular transform to Y-channel pixels inside the combined privacy mask. Generates four groups of five odd-valued key parameters per frame and saves encrypted PNG frames and a V1 private-key MAT file. |
+| `full_video_decryption.m.txt` | V1 decryptor for the V1 encrypted PNGs and V1 key file. It reverses the transform within the mask and reports recovery measurements. Its RGB-to-YCbCr conversion path can introduce integer rounding differences. |
+| `full_video_encryption_v2.m.txt` | V2 encryption. Uses the same per-frame four-stage Y-channel transformation, and additionally saves each exact encrypted Y plane and the source Cb/Cr planes as sidecars. It writes to a separate V2 output folder and saves a separate V2 key file. |
+| `full_video_decryption_v2.m.txt` | V2 decryptor. Uses the V2 keys and exact encrypted-Y and Cb/Cr sidecars to decrypt the PNG sequence and measure recovery. |
+| `video_reconstruction.m.txt` | Reconstructs original, encrypted, and decrypted MP4s from the V2 PNG sequences. It sets output frame rate to 24 FPS and VideoWriter quality to 95. The script notes that MP4 is lossy and this step does not establish exact decryption after MP4 compression. |
+| `decrypted_frame_video_reconstruction.m.txt` | Separate short reconstruction script expecting `full_video_decryption_authorized_results/decrypted_frames/`. That folder is not produced by the included V1 or V2 decryptors, so the intended upstream workflow is unclear from the supplied files. |
+| `compression_test_q95_first24.m.txt` | Encodes the first 24 V2 encrypted PNG frames to an MPEG-4 MP4 at 24 FPS and VideoWriter quality 95, decodes it back to PNG frames, and measures compression differences. |
+| `compression_test_q75_first24.m.txt` | Same pilot structure at VideoWriter quality 75, with separate output names and folders. |
+| `post_compression_decryption_q95_first24.m.txt` | Decrypts the first 24 frames decoded from the Q95 MP4 using V2 keys and masks. It uses the decoded MP4 RGB frames as input and does not use the lossless Y/chroma sidecars. |
+| `post_compression_decryption_q75_first24.m.txt` | Matching post-compression decryption test for the Q75 pilot; also uses decoded MP4 frames and not the lossless sidecars. |
+| `performance_evaluation.m.txt` | Combines segmentation, V2 encryption/decryption, key-sensitivity, reconstruction, and MP4 measurements into performance outputs. It expects the V2 outputs and summary CSVs and requires MATLAB’s `ssim` function. |
+
+The files are supplied with `.m.txt` suffixes. Save or rename MATLAB scripts as `.m` files before running them in MATLAB. Keep the Python script as `.py`.
+
+### Workflow and data flow
+
+The main full-frame route is:
+
+1. Provide `input_video.mp4` in the MATLAB current folder/project folder.
+2. Run `extract_frames.m.txt` to create `extracted_frames/`.
+3. Run `yolo_person_segmentation_tracking.py` in a configured Python environment. It creates combined masks in `yolo_segmentation_results/privacy_masks/`.
+4. Run either the V1 encryption/decryption pair or the V2 encryption/decryption pair. V2 also creates exact component sidecars and is the version expected by the reconstruction, compression-pilot, and performance scripts.
+5. Optionally run `video_reconstruction.m.txt` to create playback MP4s from the V2 PNG sequences.
+6. Optionally run one compression test, then its matching post-compression decryption test.
+7. Run `performance_evaluation.m.txt` after its required V2, segmentation, and reconstruction outputs exist.
+
+`preprocessing_baseline.m.txt`, `frame_variation_analysis.m.txt`, and `feature_extraction.m.txt` are separate analysis scripts. Their outputs are not inputs to encryption or decryption.
+
+### Dependencies and setup assumptions
+
+The Python segmentation script imports `cv2`, `numpy`, and `ultralytics`. It loads `yolo26n-seg.pt` and specifies `bytetrack.yaml`. The supplied files do not state Python or package versions and do not include a requirements file. OpenCV must support the MP4 writer used for the annotated preview.
+
+The MATLAB scripts use `VideoReader`, `VideoWriter`, frame and image I/O, RGB/YCbCr conversion, tables, plots, and graphics export. Feature extraction also uses `imgradient` and `stdfilt`. `performance_evaluation.m.txt` stops with an error if `ssim` is unavailable. The supplied files do not specify a MATLAB release or complete toolbox requirements.
+
+Several scripts assume a particular folder layout. The Python file hard-codes `D:\Users\acer\Documents\MATLAB\VideoEncryptionProject` as its project folder and sets the preview FPS to 24. The short authorized-video reconstruction script also hard-codes that project path. The MATLAB V1/V2 scripts generally derive the project folder from their script location, so they need to be placed consistently with their expected data folders.
+
+### Important mismatches and limitations
+
+- **This is not the earlier dataset workflow.** The earlier workflow samples multiple MP4 files from `data/converted_mp4/`, expects `sample_frames/`, `label_masks/`, `detections.csv`, and `run_summary.csv`, and uses a Python bridge path. The new Python script instead reads `extracted_frames/` and writes `privacy_masks/`, `instance_masks/`, and differently named CSVs. It is not a drop-in replacement for that bridge.
+- **The keying strategy differs.** The earlier encryption script assigns keys by ByteTrack ID. The new V1/V2 scripts generate key parameters per frame and use a combined binary mask; they do not retain one key per tracked person across frames.
+- **V1 and V2 outputs and keys are separate.** V1 uses `full_video_encryption_results/` and `video_encryption_keys.mat`. V2 uses `full_video_encryption_v2_results/`, component sidecars, and `video_encryption_keys_v2.mat`. Use each version with its matching decryptor; do not mix their files.
+- **V2 decryption depends on sidecars.** The V2 decryptor requires exact encrypted-Y PNGs and Cb/Cr MAT files. The post-compression tests intentionally omit these sidecars and decrypt lossy-decoded RGB frames, so their measurements are not the same as the V2 lossless-component recovery measurements.
+- **The compression tests are 24-frame pilots.** Both use the first 24 frames at a hard-coded 24 FPS. Their quality values are MATLAB VideoWriter settings, not H.264 QP values.
+- **The frame rate is not consistently derived from the input.** Frame extraction writes all frames, but the Python preview FPS and MATLAB reconstruction/compression FPS are set to 24. Confirm the source rate before interpreting playback duration or timing.
+- **Masks determine coverage.** Only Y-channel pixels where the combined mask is nonzero are transformed; chroma is retained and RGB pixels outside the mask are copied unchanged by the encryption code. Missed detections or incomplete masks therefore leave those areas untransformed.
+- **The code does not establish production-grade cryptographic security.** The scripts describe the transform as an academic implementation and state that it does not implement ABE access control or establish security against cryptanalytic attacks. Keys are generated with MATLAB `rng('shuffle')`; the files do not establish a cryptographically secure key-generation process, authentication, or secure key exchange. Keep private key files out of public repositories.
+- **Outputs may be stale after reruns.** Scripts create output folders but generally do not clear old files. Verify matching frame counts and filenames before running later stages or interpreting measurements.
+- **No measured results are included here.** These scripts define calculations and output files, but no generated results are part of this file set. Report metrics only after running the relevant workflow and inspecting its output files.
