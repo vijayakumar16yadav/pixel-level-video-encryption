@@ -1,0 +1,234 @@
+
+clc;
+clear;
+close all;
+
+fprintf('\n==========================================================\n');
+fprintf(' VIDEO RECONSTRUCTION - ORIGINAL / ENCRYPTED / DECRYPTED\n');
+fprintf('==========================================================\n');
+
+%% STEP 1: PROJECT PATHS
+projectFolder = fileparts(mfilename('fullpath'));
+
+originalFrameFolder = fullfile(projectFolder, 'extracted_frames');
+encryptedFrameFolder = fullfile(projectFolder, ...
+    'full_video_encryption_v2_results', 'encrypted_frames');
+decryptedFrameFolder = fullfile(projectFolder, ...
+    'full_video_decryption_v2_results', 'decrypted_frames');
+
+outputFolder = fullfile(projectFolder, 'video_reconstruction_results');
+
+if ~isfolder(outputFolder)
+    mkdir(outputFolder);
+end
+
+%% STEP 2: CHECK INPUT FRAME SEQUENCES
+originalFiles = dir(fullfile(originalFrameFolder, 'frame_*.png'));
+encryptedFiles = dir(fullfile(encryptedFrameFolder, 'encrypted_frame_*.png'));
+decryptedFiles = dir(fullfile(decryptedFrameFolder, 'decrypted_frame_*.png'));
+
+[~, order] = sort({originalFiles.name});
+originalFiles = originalFiles(order);
+[~, order] = sort({encryptedFiles.name});
+encryptedFiles = encryptedFiles(order);
+[~, order] = sort({decryptedFiles.name});
+decryptedFiles = decryptedFiles(order);
+
+frameCount = numel(originalFiles);
+
+if frameCount == 0
+    error('No original frames found in: %s', originalFrameFolder);
+end
+
+if numel(encryptedFiles) ~= frameCount || numel(decryptedFiles) ~= frameCount
+    error(['Frame count mismatch. Original: %d, encrypted: %d, ' ...
+        'decrypted: %d. Run encryption V2 and decryption V2 first.'], ...
+        frameCount, numel(encryptedFiles), numel(decryptedFiles));
+end
+
+% Confirm sequential filenames for all three sequences.
+for n = 1:frameCount
+    expectedOriginal = sprintf('frame_%04d.png', n);
+    expectedEncrypted = sprintf('encrypted_frame_%04d.png', n);
+    expectedDecrypted = sprintf('decrypted_frame_%04d.png', n);
+
+    if ~strcmp(originalFiles(n).name, expectedOriginal) || ...
+       ~strcmp(encryptedFiles(n).name, expectedEncrypted) || ...
+       ~strcmp(decryptedFiles(n).name, expectedDecrypted)
+        error('Unexpected or missing frame filename at index %d.', n);
+    end
+end
+
+firstFrame = imread(fullfile(originalFrameFolder, originalFiles(1).name));
+[frameHeight, frameWidth, channels] = size(firstFrame);
+
+if channels ~= 3
+    error('Expected RGB input frames.');
+end
+
+% Original video metadata supplied by the project preprocessing stage.
+outputFPS = 24;
+videoDuration = frameCount / outputFPS;
+videoQuality = 95;
+
+fprintf('Original frames: %d\n', frameCount);
+fprintf('Encrypted frames: %d\n', numel(encryptedFiles));
+fprintf('Decrypted frames: %d\n', numel(decryptedFiles));
+fprintf('Resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('Output frame rate: %.2f FPS\n', outputFPS);
+fprintf('Expected duration: %.3f seconds\n', videoDuration);
+fprintf('MP4 quality setting: %d/100\n', videoQuality);
+
+%% STEP 3: DEFINE OUTPUT VIDEO FILES
+originalVideoPath = fullfile(outputFolder, 'original_video.mp4');
+encryptedVideoPath = fullfile(outputFolder, 'encrypted_video.mp4');
+decryptedVideoPath = fullfile(outputFolder, 'decrypted_video.mp4');
+
+%% STEP 4: CREATE ORIGINAL VIDEO
+fprintf('\nCreating original video...\n');
+writeFrameSequence(originalFrameFolder, 'frame_', frameCount, ...
+    frameHeight, frameWidth, originalVideoPath, outputFPS, videoQuality);
+
+%% STEP 5: CREATE ENCRYPTED VIDEO
+fprintf('\nCreating encrypted video...\n');
+writeFrameSequence(encryptedFrameFolder, 'encrypted_frame_', frameCount, ...
+    frameHeight, frameWidth, encryptedVideoPath, outputFPS, videoQuality);
+
+%% STEP 6: CREATE DECRYPTED VIDEO
+fprintf('\nCreating decrypted video...\n');
+writeFrameSequence(decryptedFrameFolder, 'decrypted_frame_', frameCount, ...
+    frameHeight, frameWidth, decryptedVideoPath, outputFPS, videoQuality);
+
+%% STEP 7: VERIFY THE CREATED MP4 FILES
+fprintf('\nVerifying reconstructed videos...\n');
+
+videoPaths = {originalVideoPath, encryptedVideoPath, decryptedVideoPath};
+videoLabels = {'Original', 'Encrypted', 'Decrypted'};
+verifiedFrameCounts = zeros(3,1);
+verifiedFrameRates = zeros(3,1);
+verifiedDurations = zeros(3,1);
+videoSizesMB = zeros(3,1);
+
+for k = 1:3
+    if ~isfile(videoPaths{k})
+        error('Output video was not created: %s', videoPaths{k});
+    end
+
+    reader = VideoReader(videoPaths{k});
+    verifiedFrameRates(k) = reader.FrameRate;
+    verifiedDurations(k) = reader.Duration;
+
+    count = 0;
+    while hasFrame(reader)
+        readFrame(reader);
+        count = count + 1;
+    end
+    verifiedFrameCounts(k) = count;
+
+    fileInfo = dir(videoPaths{k});
+    videoSizesMB(k) = fileInfo.bytes / (1024^2);
+
+    fprintf('%s video: %d frames | %.2f FPS | %.3f s | %.2f MB\n', ...
+        videoLabels{k}, count, verifiedFrameRates(k), ...
+        verifiedDurations(k), videoSizesMB(k));
+end
+
+allVideosHaveExpectedFrames = all(verifiedFrameCounts == frameCount);
+
+%% STEP 8: SAVE RECONSTRUCTION SUMMARY
+summaryPath = fullfile(outputFolder, 'video_reconstruction_summary.txt');
+fid = fopen(summaryPath, 'w');
+
+if fid == -1
+    warning('Could not create summary text file.');
+else
+    fprintf(fid, 'VIDEO RECONSTRUCTION SUMMARY\n');
+    fprintf(fid, 'Frames in each input sequence: %d\n', frameCount);
+    fprintf(fid, 'Frame resolution: %d x %d\n', frameWidth, frameHeight);
+    fprintf(fid, 'Requested frame rate: %.2f FPS\n', outputFPS);
+    fprintf(fid, 'Expected duration: %.6f seconds\n', videoDuration);
+    fprintf(fid, 'VideoWriter profile: MPEG-4\n');
+    fprintf(fid, 'VideoWriter quality setting: %d/100\n\n', videoQuality);
+
+    for k = 1:3
+        fprintf(fid, '%s video\n', videoLabels{k});
+        fprintf(fid, 'File: %s\n', videoPaths{k});
+        fprintf(fid, 'Decoded frames: %d\n', verifiedFrameCounts(k));
+        fprintf(fid, 'Decoded frame rate: %.4f FPS\n', verifiedFrameRates(k));
+        fprintf(fid, 'Decoded duration: %.6f seconds\n', verifiedDurations(k));
+        fprintf(fid, 'File size: %.4f MB\n\n', videoSizesMB(k));
+    end
+
+    fprintf(fid, 'All videos contain the expected frame count: %d\n', ...
+        allVideosHaveExpectedFrames);
+    fprintf(fid, '\nIMPORTANT LIMITATION:\n');
+    fprintf(fid, ['MP4 is a lossy delivery format. Exact decryption V2 used ' ...
+        'lossless encrypted Y and Cb/Cr sidecar files before MP4 creation.\n']);
+    fprintf(fid, ['This reconstruction step does not demonstrate decryption ' ...
+        'after lossy MP4 compression.\n']);
+    fclose(fid);
+end
+
+%% STEP 9: DISPLAY FINAL STATUS
+fprintf('\n==========================================================\n');
+fprintf(' VIDEO RECONSTRUCTION COMPLETED\n');
+fprintf('==========================================================\n');
+fprintf('Original video:   %s\n', originalVideoPath);
+fprintf('Encrypted video:  %s\n', encryptedVideoPath);
+fprintf('Decrypted video:  %s\n', decryptedVideoPath);
+fprintf('All videos have expected frame count: %d\n', ...
+    allVideosHaveExpectedFrames);
+fprintf('Summary saved: %s\n', summaryPath);
+fprintf('\nNOTE: MP4 files are for playback and visual comparison.\n');
+fprintf('Exact decryption used lossless V2 component files.\n');
+fprintf('==========================================================\n');
+
+%% LOCAL FUNCTION: WRITE ONE PNG FRAME SEQUENCE TO MP4
+function writeFrameSequence(inputFolder, filePrefix, frameCount, ...
+    expectedHeight, expectedWidth, outputPath, frameRate, quality)
+
+    % MPEG-4 is supported by MATLAB VideoWriter on Windows.
+    writer = VideoWriter(outputPath, 'MPEG-4');
+    writer.FrameRate = frameRate;
+    writer.Quality = quality;
+
+    open(writer);
+
+    try
+        for n = 1:frameCount
+            frameName = sprintf('%s%04d.png', filePrefix, n);
+            framePath = fullfile(inputFolder, frameName);
+
+            if ~isfile(framePath)
+                error('Missing frame: %s', framePath);
+            end
+
+            currentFrame = imread(framePath);
+
+            if ndims(currentFrame) == 2
+                currentFrame = repmat(currentFrame, [1 1 3]);
+            end
+
+            if size(currentFrame,1) ~= expectedHeight || ...
+               size(currentFrame,2) ~= expectedWidth || ...
+               size(currentFrame,3) ~= 3
+                error('Unexpected frame dimensions in %s.', frameName);
+            end
+
+            if ~isa(currentFrame, 'uint8')
+                currentFrame = im2uint8(currentFrame);
+            end
+
+            writeVideo(writer, currentFrame);
+
+            if mod(n,50) == 0 || n == 1 || n == frameCount
+                fprintf('Written frame %d of %d\n', n, frameCount);
+            end
+        end
+    catch ME
+        close(writer);
+        rethrow(ME);
+    end
+
+    close(writer);
+end

@@ -1,0 +1,432 @@
+%% FULL VIDEO PIXEL-LEVEL DECRYPTION
+% Project: Pixel-Level Video Encryption for Privacy Protection
+% Method: Inverse of the four-stage luminance transformation
+%
+% IMPORTANT:
+% - Uses the encrypted PNG frames produced by full_video_encryption.m.
+% - Uses the private key MAT-file saved OUTSIDE the public project folder.
+% - Uses the matching YOLO privacy masks and original frames for validation.
+% - The encrypted RGB PNG is converted back to YCbCr before decryption.
+%   RGB/YCbCr integer conversion can introduce small rounding differences.
+%   The script measures the actual recovery error rather than assuming zero.
+% - This is an academic implementation, not a production-certified cipher.
+
+clc;
+clear;
+close all;
+
+fprintf('\n==========================================================\n');
+fprintf(' FULL VIDEO PIXEL-LEVEL DECRYPTION\n');
+fprintf('==========================================================\n');
+
+%% STEP 1: PROJECT PATHS
+
+projectFolder = fileparts(mfilename('fullpath'));
+originalFrameFolder = fullfile(projectFolder, 'extracted_frames');
+maskFolder = fullfile(projectFolder, ...
+    'yolo_segmentation_results', 'privacy_masks');
+
+encryptionFolder = fullfile(projectFolder, ...
+    'full_video_encryption_results');
+encryptedFrameFolder = fullfile(encryptionFolder, 'encrypted_frames');
+
+outputFolder = fullfile(projectFolder, 'full_video_decryption_results');
+decryptedFrameFolder = fullfile(outputFolder, 'decrypted_frames');
+previewFolder = fullfile(outputFolder, 'previews');
+
+projectParent = fileparts(projectFolder);
+privateKeyFile = fullfile(projectParent, ...
+    'VideoEncryption_PrivateKeys', 'video_encryption_keys.mat');
+
+if ~isfolder(originalFrameFolder)
+    error('Original extracted-frame folder not found: %s', originalFrameFolder);
+end
+if ~isfolder(maskFolder)
+    error('Privacy-mask folder not found: %s', maskFolder);
+end
+if ~isfolder(encryptedFrameFolder)
+    error('Encrypted-frame folder not found: %s', encryptedFrameFolder);
+end
+if ~isfile(privateKeyFile)
+    error(['Private key file not found: %s\n' ...
+        'The encryption key file is required for decryption.'], privateKeyFile);
+end
+
+if ~isfolder(outputFolder)
+    mkdir(outputFolder);
+end
+if ~isfolder(decryptedFrameFolder)
+    mkdir(decryptedFrameFolder);
+end
+if ~isfolder(previewFolder)
+    mkdir(previewFolder);
+end
+
+%% STEP 2: LOAD THE PRIVATE KEY MATERIAL
+
+keyData = load(privateKeyFile, ...
+    'secretKeysByFrame', 'frameCount', 'frameHeight', 'frameWidth');
+
+if ~isfield(keyData, 'secretKeysByFrame')
+    error('The private key file does not contain secretKeysByFrame.');
+end
+
+secretKeysByFrame = keyData.secretKeysByFrame;
+keyFrameCount = keyData.frameCount;
+keyFrameHeight = keyData.frameHeight;
+keyFrameWidth = keyData.frameWidth;
+
+%% STEP 3: FIND AND MATCH ORIGINAL, ENCRYPTED AND MASK FILES
+
+originalFiles = dir(fullfile(originalFrameFolder, 'frame_*.png'));
+encryptedFiles = dir(fullfile(encryptedFrameFolder, 'encrypted_frame_*.png'));
+maskFiles = dir(fullfile(maskFolder, 'mask_*.png'));
+
+[~, order] = sort({originalFiles.name});
+originalFiles = originalFiles(order);
+[~, order] = sort({encryptedFiles.name});
+encryptedFiles = encryptedFiles(order);
+[~, order] = sort({maskFiles.name});
+maskFiles = maskFiles(order);
+
+frameCount = numel(encryptedFiles);
+
+if frameCount == 0
+    error('No encrypted_frame_*.png files were found.');
+end
+if numel(originalFiles) ~= frameCount || numel(maskFiles) ~= frameCount
+    error(['Frame count mismatch. Original: %d, encrypted: %d, masks: %d.'], ...
+        numel(originalFiles), frameCount, numel(maskFiles));
+end
+if keyFrameCount ~= frameCount || size(secretKeysByFrame, 1) ~= frameCount
+    error('The number of saved key sets does not match the encrypted frames.');
+end
+
+firstOriginal = imread(fullfile(originalFrameFolder, originalFiles(1).name));
+[frameHeight, frameWidth, channels] = size(firstOriginal);
+
+if channels ~= 3
+    error('Original video frames must be RGB images.');
+end
+if frameHeight ~= keyFrameHeight || frameWidth ~= keyFrameWidth
+    error('Frame dimensions do not match the dimensions stored with the keys.');
+end
+
+% Verify the expected name-to-name pairing for every frame.
+for n = 1:frameCount
+    expectedOriginal = sprintf('frame_%04d.png', n);
+    expectedEncrypted = sprintf('encrypted_frame_%04d.png', n);
+    expectedMask = sprintf('mask_%04d.png', n);
+
+    if ~strcmp(originalFiles(n).name, expectedOriginal) || ...
+       ~strcmp(encryptedFiles(n).name, expectedEncrypted) || ...
+       ~strcmp(maskFiles(n).name, expectedMask)
+        error('Unexpected file pairing or filename at frame %d.', n);
+    end
+end
+
+fprintf('Encrypted frames found: %d\n', frameCount);
+fprintf('Original frames found: %d\n', numel(originalFiles));
+fprintf('Privacy masks found: %d\n', numel(maskFiles));
+fprintf('Frame resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('Private key file loaded successfully.\n');
+
+%% STEP 4: INITIALIZE METRICS AND PREVIEW STORAGE
+
+protectedPixelCount = zeros(frameCount, 1);
+protectedPercentage = zeros(frameCount, 1);
+protectedRegionMSE = zeros(frameCount, 1);
+protectedRegionPSNR = zeros(frameCount, 1);
+fullFrameMSE = zeros(frameCount, 1);
+fullFramePSNR = zeros(frameCount, 1);
+meanAbsoluteYError = zeros(frameCount, 1);
+maximumAbsoluteYError = zeros(frameCount, 1);
+exactYRecoveryPercentage = zeros(frameCount, 1);
+backgroundPreserved = false(frameCount, 1);
+frameProcessingTime = zeros(frameCount, 1);
+
+previewFrameNumbers = unique([1, ceil(frameCount / 2), frameCount]);
+previewOriginal = cell(numel(previewFrameNumbers), 1);
+previewEncrypted = cell(numel(previewFrameNumbers), 1);
+previewDecrypted = cell(numel(previewFrameNumbers), 1);
+
+videoTimer = tic;
+
+%% STEP 5: DECRYPT EVERY FRAME
+
+for frameNumber = 1:frameCount
+
+    frameTimer = tic;
+
+    % Read corresponding original, encrypted and mask images.
+    originalFrame = imread(fullfile(originalFrameFolder, ...
+        originalFiles(frameNumber).name));
+    encryptedFrame = imread(fullfile(encryptedFrameFolder, ...
+        encryptedFiles(frameNumber).name));
+    maskImage = imread(fullfile(maskFolder, maskFiles(frameNumber).name));
+
+    if ndims(maskImage) == 3
+        maskImage = rgb2gray(maskImage);
+    end
+
+    if ~isequal(size(originalFrame), [frameHeight, frameWidth, 3]) || ...
+       ~isequal(size(encryptedFrame), [frameHeight, frameWidth, 3]) || ...
+       ~isequal(size(maskImage), [frameHeight, frameWidth])
+        error('Frame or mask dimensions are incorrect at frame %d.', frameNumber);
+    end
+
+    % White mask pixels are protected; black pixels are background.
+    privacyMask = maskImage > 0;
+    maskIndices = find(privacyMask);
+    rgbMask = repmat(privacyMask, [1, 1, 3]);
+
+    protectedPixelCount(frameNumber) = numel(maskIndices);
+    protectedPercentage(frameNumber) = ...
+        100 * numel(maskIndices) / numel(privacyMask);
+
+    % Convert the saved encrypted RGB frame into YCbCr.
+    encryptedYCbCr = rgb2ycbcr(encryptedFrame);
+    encryptedY = encryptedYCbCr(:,:,1);
+    decryptedY = encryptedY;
+
+    % Get the four groups of five parameters saved for this frame.
+    currentKeys = squeeze(secretKeysByFrame(frameNumber, :, :));
+
+    % Decrypt only the pixels selected by the privacy mask.
+    if ~isempty(maskIndices)
+        [pixelRows, pixelCols] = ind2sub( ...
+            [frameHeight, frameWidth], maskIndices);
+        pixelRows = double(pixelRows) - 1;  % Paper uses zero-based rows.
+        pixelCols = double(pixelCols) - 1;  % Paper uses zero-based columns.
+
+        pixelValues = double(encryptedY(maskIndices));
+
+        % Reverse the four transformations in reverse order: 4, 3, 2, 1.
+        for stage = 4:-1:1
+            k1 = double(currentKeys(stage, 1));
+            k2 = double(currentKeys(stage, 2));
+            k3 = double(currentKeys(stage, 3));
+            k4 = double(currentKeys(stage, 4));
+            k5 = double(currentKeys(stage, 5));
+
+            X = mod(k2 .* pixelRows - k3, 256);
+            Y = mod(k4 .* pixelCols - k5, 256);
+
+            keyValues = mod(k1 .* ...
+                (mod(X.^2, 256) + mod(Y.^2, 256)), 256);
+
+            pixelValues = mod(keyValues - pixelValues, 256);
+        end
+
+        decryptedY(maskIndices) = uint8(pixelValues);
+    end
+
+    % Replace the decrypted luminance channel and reconstruct RGB.
+    decryptedYCbCr = encryptedYCbCr;
+    decryptedYCbCr(:,:,1) = decryptedY;
+    convertedDecrypted = ycbcr2rgb(decryptedYCbCr);
+
+    % Retain the encrypted frame outside the privacy mask. The encryption
+    % stage was designed to leave those RGB pixels unchanged.
+    decryptedFrame = encryptedFrame;
+    decryptedFrame(rgbMask) = convertedDecrypted(rgbMask);
+
+    % Compare recovered Y values with the original frame's Y values.
+    originalYCbCr = rgb2ycbcr(originalFrame);
+    originalY = originalYCbCr(:,:,1);
+
+    if ~isempty(maskIndices)
+        yError = abs(double(originalY(maskIndices)) - ...
+            double(decryptedY(maskIndices)));
+        meanAbsoluteYError(frameNumber) = mean(yError);
+        maximumAbsoluteYError(frameNumber) = max(yError);
+        exactYRecoveryPercentage(frameNumber) = ...
+            100 * nnz(yError == 0) / numel(yError);
+
+        originalProtected = double(originalFrame(rgbMask));
+        decryptedProtected = double(decryptedFrame(rgbMask));
+        protectedError = originalProtected - decryptedProtected;
+        currentProtectedMSE = mean(protectedError.^2);
+    else
+        meanAbsoluteYError(frameNumber) = 0;
+        maximumAbsoluteYError(frameNumber) = 0;
+        exactYRecoveryPercentage(frameNumber) = 100;
+        currentProtectedMSE = 0;
+    end
+
+    protectedRegionMSE(frameNumber) = currentProtectedMSE;
+    if currentProtectedMSE == 0
+        protectedRegionPSNR(frameNumber) = Inf;
+    else
+        protectedRegionPSNR(frameNumber) = ...
+            10 * log10((255^2) / currentProtectedMSE);
+    end
+
+    % Full-frame reconstruction metrics.
+    fullError = double(originalFrame) - double(decryptedFrame);
+    currentFullMSE = mean(fullError(:).^2);
+    fullFrameMSE(frameNumber) = currentFullMSE;
+
+    if currentFullMSE == 0
+        fullFramePSNR(frameNumber) = Inf;
+    else
+        fullFramePSNR(frameNumber) = ...
+            10 * log10((255^2) / currentFullMSE);
+    end
+
+    % Verify that background pixels are identical to the original.
+    backgroundMaskRGB = ~rgbMask;
+    backgroundPreserved(frameNumber) = isequal( ...
+        originalFrame(backgroundMaskRGB), ...
+        decryptedFrame(backgroundMaskRGB));
+
+    % Save the decrypted image as a lossless PNG.
+    decryptedName = sprintf('decrypted_frame_%04d.png', frameNumber);
+    imwrite(decryptedFrame, fullfile(decryptedFrameFolder, decryptedName));
+
+    % Save original/encrypted/decrypted previews for the first, middle and last frames.
+    previewPosition = find(previewFrameNumbers == frameNumber, 1);
+    if ~isempty(previewPosition)
+        previewOriginal{previewPosition} = originalFrame;
+        previewEncrypted{previewPosition} = encryptedFrame;
+        previewDecrypted{previewPosition} = decryptedFrame;
+    end
+
+    frameProcessingTime(frameNumber) = toc(frameTimer);
+
+    if mod(frameNumber, 25) == 0 || frameNumber == 1 || frameNumber == frameCount
+        fprintf(['Decrypted frame %d of %d | protected: %.2f%% ' ...
+            '| Y exact: %.2f%% | time: %.3f s\n'], ...
+            frameNumber, frameCount, ...
+            protectedPercentage(frameNumber), ...
+            exactYRecoveryPercentage(frameNumber), ...
+            frameProcessingTime(frameNumber));
+    end
+end
+
+%% STEP 6: SAVE THE PER-FRAME DECRYPTION SUMMARY
+
+FrameNumber = (1:frameCount)';
+ProtectedPixelCount = protectedPixelCount;
+ProtectedPercentage = protectedPercentage;
+MeanAbsoluteYError = meanAbsoluteYError;
+MaximumAbsoluteYError = maximumAbsoluteYError;
+ExactYRecoveryPercentage = exactYRecoveryPercentage;
+ProtectedRegionMSE = protectedRegionMSE;
+ProtectedRegionPSNR_dB = protectedRegionPSNR;
+FullFrameMSE = fullFrameMSE;
+FullFramePSNR_dB = fullFramePSNR;
+ProcessingTimeSeconds = frameProcessingTime;
+BackgroundPreserved = backgroundPreserved;
+
+summaryTable = table( ...
+    FrameNumber, ProtectedPixelCount, ProtectedPercentage, ...
+    MeanAbsoluteYError, MaximumAbsoluteYError, ExactYRecoveryPercentage, ...
+    ProtectedRegionMSE, ProtectedRegionPSNR_dB, ...
+    FullFrameMSE, FullFramePSNR_dB, ...
+    ProcessingTimeSeconds, BackgroundPreserved);
+
+summaryPath = fullfile(outputFolder, 'decryption_summary.csv');
+writetable(summaryTable, summaryPath);
+
+%% STEP 7: SAVE A VISUAL COMPARISON OF FIRST, MIDDLE AND LAST FRAMES
+
+previewFigure = figure('Visible', 'off', ...
+    'Name', 'Full Video Decryption Preview', ...
+    'Position', [100, 100, 1500, 1200]);
+
+layout = tiledlayout(numel(previewFrameNumbers), 3, ...
+    'TileSpacing', 'compact', 'Padding', 'compact');
+
+for p = 1:numel(previewFrameNumbers)
+    nexttile;
+    imshow(previewOriginal{p});
+    title(sprintf('Original - Frame %04d', previewFrameNumbers(p)));
+
+    nexttile;
+    imshow(previewEncrypted{p});
+    title(sprintf('Encrypted - Frame %04d', previewFrameNumbers(p)));
+
+    nexttile;
+    imshow(previewDecrypted{p});
+    title(sprintf('Decrypted - Frame %04d', previewFrameNumbers(p)));
+end
+
+sgtitle(layout, 'Original, Encrypted and Decrypted Video Frames');
+exportgraphics(previewFigure, ...
+    fullfile(previewFolder, 'decryption_preview.png'), ...
+    'Resolution', 160);
+close(previewFigure);
+
+%% STEP 8: WRITE THE FINAL RUN SUMMARY
+
+totalProcessingTime = sum(frameProcessingTime);
+averageFrameTime = mean(frameProcessingTime);
+approximateFPS = 1 / averageFrameTime;
+allBackgroundPreserved = all(backgroundPreserved);
+
+averageProtectedMSE = mean(protectedRegionMSE);
+if averageProtectedMSE == 0
+    averageProtectedPSNR = Inf;
+else
+    averageProtectedPSNR = 10 * log10((255^2) / averageProtectedMSE);
+end
+
+averageFullMSE = mean(fullFrameMSE);
+if averageFullMSE == 0
+    averageFullPSNR = Inf;
+else
+    averageFullPSNR = 10 * log10((255^2) / averageFullMSE);
+end
+
+summaryTextPath = fullfile(outputFolder, ...
+    'decryption_parameters_and_summary.txt');
+fid = fopen(summaryTextPath, 'w');
+if fid == -1
+    warning('Could not write decryption summary text file.');
+else
+    fprintf(fid, 'PIXEL-LEVEL VIDEO DECRYPTION SUMMARY\n');
+    fprintf(fid, '====================================\n');
+    fprintf(fid, 'Frames decrypted: %d\n', frameCount);
+    fprintf(fid, 'Frame resolution: %d x %d\n', frameWidth, frameHeight);
+    fprintf(fid, 'Decryption method: Reverse four-stage modular subtraction\n');
+    fprintf(fid, 'Key file loaded from: %s\n', privateKeyFile);
+    fprintf(fid, 'Average protected-region MSE: %.10f\n', averageProtectedMSE);
+    fprintf(fid, 'Average protected-region PSNR: %.6f dB\n', averageProtectedPSNR);
+    fprintf(fid, 'Average full-frame MSE: %.10f\n', averageFullMSE);
+    fprintf(fid, 'Average full-frame PSNR: %.6f dB\n', averageFullPSNR);
+    fprintf(fid, 'All backgrounds preserved exactly: %d\n', allBackgroundPreserved);
+    fprintf(fid, 'Total decryption processing time: %.6f seconds\n', totalProcessingTime);
+    fprintf(fid, 'Average frame processing time: %.6f seconds\n', averageFrameTime);
+    fprintf(fid, 'Approximate processing speed: %.4f FPS\n', approximateFPS);
+    fprintf(fid, '\nRounding note:\n');
+    fprintf(fid, ['Encrypted RGB PNGs are converted back to YCbCr before inversion. ' ...
+        'Integer RGB/YCbCr conversion may cause small luminance rounding errors. ' ...
+        'Per-frame Y recovery errors are reported in decryption_summary.csv.\n']);
+    fprintf(fid, '\nSecurity limitation:\n');
+    fprintf(fid, ['This is an academic implementation of the paper''s four-stage ' ...
+        'pixel transformation. It does not implement ABE access control or ' ...
+        'establish production-grade cryptographic security.\n']);
+    fclose(fid);
+end
+
+%% STEP 9: DISPLAY FINAL RESULTS
+
+fprintf('\n==========================================================\n');
+fprintf(' FULL VIDEO DECRYPTION COMPLETED\n');
+fprintf('==========================================================\n');
+fprintf('Frames decrypted: %d\n', frameCount);
+fprintf('Frame resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('All backgrounds preserved exactly: %d\n', allBackgroundPreserved);
+fprintf('Average protected-region MSE: %.10f\n', averageProtectedMSE);
+fprintf('Average protected-region PSNR: %.4f dB\n', averageProtectedPSNR);
+fprintf('Average full-frame MSE: %.10f\n', averageFullMSE);
+fprintf('Average full-frame PSNR: %.4f dB\n', averageFullPSNR);
+fprintf('Total processing time: %.3f seconds\n', totalProcessingTime);
+fprintf('Average processing time per frame: %.4f seconds\n', averageFrameTime);
+fprintf('Approximate processing speed: %.2f FPS\n', approximateFPS);
+fprintf('\nDecrypted frames saved in:\n%s\n', decryptedFrameFolder);
+fprintf('\nDecryption summary CSV:\n%s\n', summaryPath);
+fprintf('\nPreview image:\n%s\n', ...
+    fullfile(previewFolder, 'decryption_preview.png'));
+fprintf('\n==========================================================\n');

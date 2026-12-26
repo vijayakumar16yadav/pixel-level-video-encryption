@@ -1,0 +1,338 @@
+
+clc;
+clear;
+close all;
+
+fprintf('\n==========================================================\n');
+fprintf(' POST-COMPRESSION DECRYPTION - FIRST 24 FRAMES\n');
+fprintf('==========================================================\n');
+
+%% STEP 1: PROJECT PATHS
+projectFolder = fileparts(mfilename('fullpath'));
+originalFrameFolder = fullfile(projectFolder, 'extracted_frames');
+maskFolder = fullfile(projectFolder, ...
+    'yolo_segmentation_results', 'privacy_masks');
+decodedFolder = fullfile(projectFolder, ...
+    'compression_test_results', 'decoded_encrypted_frames_q75');
+
+outputFolder = fullfile(projectFolder, ...
+    'post_compression_decryption_q75_results');
+decryptedFrameFolder = fullfile(outputFolder, 'decrypted_frames');
+
+projectParent = fileparts(projectFolder);
+privateKeyFile = fullfile(projectParent, 'VideoEncryption_PrivateKeys', ...
+    'video_encryption_keys_v2.mat');
+
+requiredPaths = {originalFrameFolder, maskFolder, decodedFolder, privateKeyFile};
+for k = 1:numel(requiredPaths)
+    if ~isfile(requiredPaths{k}) && ~isfolder(requiredPaths{k})
+        error('Required input not found: %s', requiredPaths{k});
+    end
+end
+
+if ~isfolder(outputFolder), mkdir(outputFolder); end
+if ~isfolder(decryptedFrameFolder), mkdir(decryptedFrameFolder); end
+
+%% STEP 2: TEST SETTINGS AND LOAD PRIVATE KEYS
+testFrameCount = 24;
+
+keyData = load(privateKeyFile, 'secretKeysByFrame', 'frameCount', ...
+    'frameHeight', 'frameWidth');
+secretKeysByFrame = keyData.secretKeysByFrame;
+keyFrameCount = keyData.frameCount;
+keyFrameHeight = keyData.frameHeight;
+keyFrameWidth = keyData.frameWidth;
+
+originalFiles = dir(fullfile(originalFrameFolder, 'frame_*.png'));
+maskFiles = dir(fullfile(maskFolder, 'mask_*.png'));
+decodedFiles = dir(fullfile(decodedFolder, 'decoded_encrypted_frame_*.png'));
+
+[~, order] = sort({originalFiles.name}); originalFiles = originalFiles(order);
+[~, order] = sort({maskFiles.name}); maskFiles = maskFiles(order);
+[~, order] = sort({decodedFiles.name}); decodedFiles = decodedFiles(order);
+
+if keyFrameCount < testFrameCount || size(secretKeysByFrame,1) < testFrameCount
+    error('The private key file does not contain keys for all test frames.');
+end
+if numel(originalFiles) < testFrameCount || ...
+        numel(maskFiles) < testFrameCount || ...
+        numel(decodedFiles) < testFrameCount
+    error('At least %d original frames, masks and decoded MP4 frames are required.', ...
+        testFrameCount);
+end
+
+firstOriginal = imread(fullfile(originalFrameFolder, 'frame_0001.png'));
+[frameHeight, frameWidth, channels] = size(firstOriginal);
+if channels ~= 3 || frameHeight ~= keyFrameHeight || frameWidth ~= keyFrameWidth
+    error('Frame dimensions do not match the dimensions stored with the keys.');
+end
+
+fprintf('Test frames: %d\n', testFrameCount);
+fprintf('Frame resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('VideoWriter quality used for compression: 75/100 (not QP)\n');
+fprintf('Private key loaded successfully.\n');
+fprintf('Decoded MP4 RGB frames will be used as decryption input.\n');
+fprintf('Lossless encrypted-Y and chroma sidecars are NOT used.\n');
+
+%% STEP 3: INITIALIZE METRICS
+protectedPercentage = zeros(testFrameCount, 1);
+protectedMSE = zeros(testFrameCount, 1);
+protectedPSNR = zeros(testFrameCount, 1);
+backgroundMSE = zeros(testFrameCount, 1);
+backgroundPSNR = zeros(testFrameCount, 1);
+fullFrameMSE = zeros(testFrameCount, 1);
+fullFramePSNR = zeros(testFrameCount, 1);
+meanAbsoluteYError = zeros(testFrameCount, 1);
+exactYRecoveryPercentage = zeros(testFrameCount, 1);
+ssimValue = nan(testFrameCount, 1);
+processingTime = zeros(testFrameCount, 1);
+
+previewFrameNumbers = [1, ceil(testFrameCount/2), testFrameCount];
+previewOriginal = cell(numel(previewFrameNumbers), 1);
+previewDecodedEncrypted = cell(numel(previewFrameNumbers), 1);
+previewDecrypted = cell(numel(previewFrameNumbers), 1);
+
+ssimAvailable = (exist('ssim', 'file') == 2);
+
+%% STEP 4: DECRYPT THE DECODED MP4 FRAMES
+for frameNumber = 1:testFrameCount
+    frameTimer = tic;
+
+    originalName = sprintf('frame_%04d.png', frameNumber);
+    maskName = sprintf('mask_%04d.png', frameNumber);
+    decodedName = sprintf('decoded_encrypted_frame_%04d.png', frameNumber);
+
+    originalFrame = imread(fullfile(originalFrameFolder, originalName));
+    decodedEncryptedFrame = imread(fullfile(decodedFolder, decodedName));
+    maskImage = imread(fullfile(maskFolder, maskName));
+
+    if ndims(maskImage) == 3
+        maskImage = rgb2gray(maskImage);
+    end
+    if ~isequal(size(originalFrame), [frameHeight, frameWidth, 3]) || ...
+       ~isequal(size(decodedEncryptedFrame), [frameHeight, frameWidth, 3]) || ...
+       ~isequal(size(maskImage), [frameHeight, frameWidth])
+        error('Image dimensions do not match at frame %d.', frameNumber);
+    end
+
+    % Convert the COMPRESSED/DECODED RGB frame to YCbCr.
+    % This is the key difference from the lossless V2 decryption test.
+    decodedYCbCr = rgb2ycbcr(decodedEncryptedFrame);
+    decodedY = decodedYCbCr(:,:,1);
+    decodedCb = decodedYCbCr(:,:,2);
+    decodedCr = decodedYCbCr(:,:,3);
+    decryptedY = decodedY;
+
+    privacyMask = maskImage > 0;
+    maskIndices = find(privacyMask);
+    rgbMask = repmat(privacyMask, [1, 1, 3]);
+    backgroundRGBMask = ~rgbMask;
+    protectedPercentage(frameNumber) = ...
+        100 * nnz(privacyMask) / numel(privacyMask);
+
+    % Retrieve the four groups of five secret parameters for this frame.
+    currentKeys = squeeze(secretKeysByFrame(frameNumber, :, :));
+
+    if ~isempty(maskIndices)
+        [pixelRows, pixelCols] = ind2sub([frameHeight, frameWidth], maskIndices);
+        pixelRows = double(pixelRows) - 1; % zero-based coordinates
+        pixelCols = double(pixelCols) - 1;
+        pixelValues = double(decodedY(maskIndices));
+
+        % Apply the inverse operations in reverse order: stage 4 to stage 1.
+        for stage = 4:-1:1
+            k1 = double(currentKeys(stage, 1));
+            k2 = double(currentKeys(stage, 2));
+            k3 = double(currentKeys(stage, 3));
+            k4 = double(currentKeys(stage, 4));
+            k5 = double(currentKeys(stage, 5));
+
+            X = mod(k2 .* pixelRows - k3, 256);
+            Yterm = mod(k4 .* pixelCols - k5, 256);
+            keyValues = mod(k1 .* ...
+                (mod(X.^2, 256) + mod(Yterm.^2, 256)), 256);
+            pixelValues = mod(keyValues - pixelValues, 256);
+        end
+
+        decryptedY(maskIndices) = uint8(pixelValues);
+    end
+
+    % Rebuild RGB using chroma from the decoded MP4 frame, not sidecar data.
+    decryptedYCbCr = cat(3, decryptedY, decodedCb, decodedCr);
+    convertedDecrypted = ycbcr2rgb(decryptedYCbCr);
+
+    % Preserve the decoded MP4 background, which is already compression-affected.
+    decryptedFrame = decodedEncryptedFrame;
+    decryptedFrame(rgbMask) = convertedDecrypted(rgbMask);
+
+    % Original frames are used only as references for quality evaluation.
+    originalYCbCr = rgb2ycbcr(originalFrame);
+    originalY = originalYCbCr(:,:,1);
+
+    if ~isempty(maskIndices)
+        yError = abs(double(originalY(maskIndices)) - ...
+            double(decryptedY(maskIndices)));
+        meanAbsoluteYError(frameNumber) = mean(yError);
+        exactYRecoveryPercentage(frameNumber) = ...
+            100 * nnz(yError == 0) / numel(yError);
+
+        protectedError = double(originalFrame(rgbMask)) - ...
+            double(decryptedFrame(rgbMask));
+        protectedMSE(frameNumber) = mean(protectedError.^2);
+    else
+        meanAbsoluteYError(frameNumber) = 0;
+        exactYRecoveryPercentage(frameNumber) = 100;
+        protectedMSE(frameNumber) = 0;
+    end
+
+    backgroundError = double(originalFrame(backgroundRGBMask)) - ...
+        double(decryptedFrame(backgroundRGBMask));
+    if isempty(backgroundError)
+        backgroundMSE(frameNumber) = 0;
+    else
+        backgroundMSE(frameNumber) = mean(backgroundError.^2);
+    end
+
+    fullError = double(originalFrame(:)) - double(decryptedFrame(:));
+    fullFrameMSE(frameNumber) = mean(fullError.^2);
+
+    protectedPSNR(frameNumber) = mseToPSNR(protectedMSE(frameNumber));
+    backgroundPSNR(frameNumber) = mseToPSNR(backgroundMSE(frameNumber));
+    fullFramePSNR(frameNumber) = mseToPSNR(fullFrameMSE(frameNumber));
+
+    if ssimAvailable
+        ssimValue(frameNumber) = ssim(decryptedFrame, originalFrame);
+    end
+
+    outputName = sprintf('post_compression_decrypted_frame_%04d.png', frameNumber);
+    imwrite(decryptedFrame, fullfile(decryptedFrameFolder, outputName));
+
+    previewIndex = find(previewFrameNumbers == frameNumber, 1);
+    if ~isempty(previewIndex)
+        previewOriginal{previewIndex} = originalFrame;
+        previewDecodedEncrypted{previewIndex} = decodedEncryptedFrame;
+        previewDecrypted{previewIndex} = decryptedFrame;
+    end
+
+    processingTime(frameNumber) = toc(frameTimer);
+
+    if mod(frameNumber, 6) == 0 || frameNumber == 1 || frameNumber == testFrameCount
+        fprintf(['Frame %02d/%02d | protected PSNR: %.3f dB | ' ...
+            'exact Y recovery: %.2f%%\n'], ...
+            frameNumber, testFrameCount, protectedPSNR(frameNumber), ...
+            exactYRecoveryPercentage(frameNumber));
+    end
+end
+
+%% STEP 5: SAVE PER-FRAME RESULTS
+FrameNumber = (1:testFrameCount)';
+ProtectedAreaPercent = protectedPercentage;
+ProtectedRegionMSE = protectedMSE;
+ProtectedRegionPSNR_dB = protectedPSNR;
+BackgroundMSE = backgroundMSE;
+BackgroundPSNR_dB = backgroundPSNR;
+FullFrameMSE = fullFrameMSE;
+FullFramePSNR_dB = fullFramePSNR;
+MeanAbsoluteYLuminanceError = meanAbsoluteYError;
+ExactYLuminanceRecoveryPercent = exactYRecoveryPercentage;
+SSIM = ssimValue;
+ProcessingTimeSeconds = processingTime;
+
+resultsTable = table(FrameNumber, ProtectedAreaPercent, ...
+    ProtectedRegionMSE, ProtectedRegionPSNR_dB, ...
+    BackgroundMSE, BackgroundPSNR_dB, FullFrameMSE, FullFramePSNR_dB, ...
+    MeanAbsoluteYLuminanceError, ExactYLuminanceRecoveryPercent, ...
+    SSIM, ProcessingTimeSeconds);
+
+csvPath = fullfile(outputFolder, 'post_compression_decryption_q75_first24.csv');
+writetable(resultsTable, csvPath);
+
+%% STEP 6: SAVE A VISUAL COMPARISON
+fig = figure('Visible', 'off', 'Position', [100 100 1600 1050]);
+layout = tiledlayout(numel(previewFrameNumbers), 3, ...
+    'TileSpacing', 'compact', 'Padding', 'compact');
+
+for p = 1:numel(previewFrameNumbers)
+    nexttile;
+    imshow(previewOriginal{p});
+    title(sprintf('Original - Frame %04d', previewFrameNumbers(p)));
+
+    nexttile;
+    imshow(previewDecodedEncrypted{p});
+    title(sprintf('Decoded encrypted MP4 - Frame %04d', previewFrameNumbers(p)));
+
+    nexttile;
+    imshow(previewDecrypted{p});
+    title(sprintf('After decryption - Frame %04d', previewFrameNumbers(p)));
+end
+
+sgtitle(layout, 'Post-H.264 Decryption Test - Quality 75 Pilot');
+previewPath = fullfile(outputFolder, 'post_compression_decryption_preview.png');
+exportgraphics(fig, previewPath, 'Resolution', 150);
+close(fig);
+
+%% STEP 7: SAVE AGGREGATE SUMMARY
+summaryPath = fullfile(outputFolder, 'post_compression_decryption_q75_summary.txt');
+fid = fopen(summaryPath, 'w');
+if fid == -1
+    error('Could not create summary file: %s', summaryPath);
+end
+
+fprintf(fid, 'POST-COMPRESSION DECRYPTION - QUALITY 75 PILOT\n');
+fprintf(fid, 'Frames tested: %d\n', testFrameCount);
+fprintf(fid, 'Resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf(fid, 'VideoWriter quality: 75/100 (not H.264 QP)\n');
+fprintf(fid, 'Decryption input: RGB frames decoded from the H.264 MP4\n');
+fprintf(fid, 'Lossless encrypted-Y/chroma sidecars used: NO\n\n');
+fprintf(fid, 'Average protected-region PSNR: %.4f dB\n', mean(protectedPSNR));
+fprintf(fid, 'Average protected-region MSE: %.8f\n', mean(protectedMSE));
+fprintf(fid, 'Average background PSNR: %.4f dB\n', mean(backgroundPSNR));
+fprintf(fid, 'Average background MSE: %.8f\n', mean(backgroundMSE));
+fprintf(fid, 'Average full-frame PSNR: %.4f dB\n', mean(fullFramePSNR));
+fprintf(fid, 'Average full-frame MSE: %.8f\n', mean(fullFrameMSE));
+fprintf(fid, 'Average exact protected Y recovery: %.4f %%\n', ...
+    mean(exactYRecoveryPercentage));
+fprintf(fid, 'Average protected Y absolute error: %.6f\n', ...
+    mean(meanAbsoluteYError));
+if ssimAvailable
+    fprintf(fid, 'Average full-frame SSIM: %.6f\n', mean(ssimValue, 'omitnan'));
+else
+    fprintf(fid, 'SSIM: not calculated (ssim function unavailable)\n');
+end
+fprintf(fid, 'Total processing time: %.4f seconds\n', sum(processingTime));
+fprintf(fid, 'Average processing time per frame: %.4f seconds\n', mean(processingTime));
+fprintf(fid, '\nDecoded MP4 RGB frames used as input; sidecars were not used.\n');
+fclose(fid);
+
+%% STEP 8: DISPLAY FINAL RESULTS
+fprintf('\n==========================================================\n');
+fprintf(' POST-COMPRESSION DECRYPTION TEST COMPLETED\n');
+fprintf('==========================================================\n');
+fprintf('Frames decrypted: %d\n', testFrameCount);
+fprintf('Average protected-region PSNR: %.4f dB\n', mean(protectedPSNR));
+fprintf('Average background PSNR: %.4f dB\n', mean(backgroundPSNR));
+fprintf('Average full-frame PSNR: %.4f dB\n', mean(fullFramePSNR));
+fprintf('Average exact protected Y recovery: %.4f %%\n', ...
+    mean(exactYRecoveryPercentage));
+fprintf('Average protected Y absolute error: %.6f\n', mean(meanAbsoluteYError));
+if ssimAvailable
+    fprintf('Average full-frame SSIM: %.6f\n', mean(ssimValue, 'omitnan'));
+else
+    fprintf('SSIM was not calculated because the function is unavailable.\n');
+end
+fprintf('Total processing time: %.3f seconds\n', sum(processingTime));
+fprintf('Decrypted frames saved to:\n%s\n', decryptedFrameFolder);
+fprintf('Comparison preview saved to:\n%s\n', previewPath);
+fprintf('CSV saved to:\n%s\n', csvPath);
+fprintf('Summary saved to:\n%s\n', summaryPath);
+fprintf('\nNOTE: Compression loss may prevent exact pixel recovery.\n');
+fprintf('==========================================================\n');
+
+%% LOCAL FUNCTION
+function value = mseToPSNR(mseValue)
+    if mseValue == 0
+        value = Inf;
+    else
+        value = 10 * log10((255^2) / mseValue);
+    end
+end

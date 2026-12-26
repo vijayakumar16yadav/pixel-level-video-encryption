@@ -1,0 +1,540 @@
+
+clc;
+clear;
+close all;
+
+fprintf('\n==========================================================\n');
+fprintf(' COMPREHENSIVE PROJECT PERFORMANCE EVALUATION\n');
+fprintf('==========================================================\n');
+
+%% STEP 1: PROJECT PATHS
+projectFolder = fileparts(mfilename('fullpath'));
+originalFolder = fullfile(projectFolder, 'extracted_frames');
+maskFolder = fullfile(projectFolder, 'yolo_segmentation_results', 'privacy_masks');
+encryptionFolder = fullfile(projectFolder, 'full_video_encryption_v2_results');
+encryptedFolder = fullfile(encryptionFolder, 'encrypted_frames');
+decryptionFolder = fullfile(projectFolder, 'full_video_decryption_v2_results');
+decryptedFolder = fullfile(decryptionFolder, 'decrypted_frames');
+reconstructionFolder = fullfile(projectFolder, 'video_reconstruction_results');
+segmentationCSV = fullfile(projectFolder, 'yolo_segmentation_results', ...
+    'frame_segmentation_summary.csv');
+encryptionCSV = fullfile(encryptionFolder, 'encryption_summary.csv');
+decryptionCSV = fullfile(decryptionFolder, 'decryption_summary.csv');
+keyFile = fullfile(fileparts(projectFolder), 'VideoEncryption_PrivateKeys', ...
+    'video_encryption_keys_v2.mat');
+outputFolder = fullfile(projectFolder, 'performance_evaluation_results');
+
+requiredPaths = {originalFolder, maskFolder, encryptedFolder, decryptedFolder, ...
+    reconstructionFolder, segmentationCSV, encryptionCSV, decryptionCSV, keyFile};
+for k = 1:numel(requiredPaths)
+    if ~exist(requiredPaths{k}, 'file') && ~isfolder(requiredPaths{k})
+        error('Required input not found: %s', requiredPaths{k});
+    end
+end
+if ~isfolder(outputFolder)
+    mkdir(outputFolder);
+end
+
+if exist('ssim', 'file') ~= 2
+    error(['MATLAB function ssim was not found. Check that Image Processing ' ...
+        'Toolbox is installed.']);
+end
+
+%% STEP 2: MATCH THE LOSSLESS PNG FRAME SEQUENCES
+originalFiles = dir(fullfile(originalFolder, 'frame_*.png'));
+encryptedFiles = dir(fullfile(encryptedFolder, 'encrypted_frame_*.png'));
+decryptedFiles = dir(fullfile(decryptedFolder, 'decrypted_frame_*.png'));
+maskFiles = dir(fullfile(maskFolder, 'mask_*.png'));
+
+[~, ix] = sort({originalFiles.name}); originalFiles = originalFiles(ix);
+[~, ix] = sort({encryptedFiles.name}); encryptedFiles = encryptedFiles(ix);
+[~, ix] = sort({decryptedFiles.name}); decryptedFiles = decryptedFiles(ix);
+[~, ix] = sort({maskFiles.name}); maskFiles = maskFiles(ix);
+
+frameCount = numel(originalFiles);
+if frameCount == 0 || numel(encryptedFiles) ~= frameCount || ...
+        numel(decryptedFiles) ~= frameCount || numel(maskFiles) ~= frameCount
+    error('Original, encrypted, decrypted and mask frame counts must match.');
+end
+
+firstFrame = imread(fullfile(originalFolder, originalFiles(1).name));
+[H, W, C] = size(firstFrame);
+if C ~= 3
+    error('Expected RGB frames.');
+end
+
+fprintf('Lossless PNG sequences found: %d frames each\n', frameCount);
+fprintf('Frame resolution: %d x %d\n', W, H);
+
+%% STEP 3: LOAD EXISTING PER-FRAME REPORTS AND PRIVATE KEY FOR KEY TEST
+segTable = readtable(segmentationCSV);
+encTable = readtable(encryptionCSV);
+decTable = readtable(decryptionCSV);
+keyData = load(keyFile, 'secretKeysByFrame', 'frameCount');
+secretKeysByFrame = keyData.secretKeysByFrame;
+
+if height(segTable) ~= frameCount || height(encTable) ~= frameCount || ...
+        height(decTable) ~= frameCount || keyData.frameCount ~= frameCount
+    error('CSV/key frame count does not match the image sequences.');
+end
+
+%% STEP 4: INITIALIZE PER-FRAME METRICS
+protectedPct = zeros(frameCount,1);
+encryptionProtectedMSE = zeros(frameCount,1);
+encryptionProtectedPSNR = zeros(frameCount,1);
+encryptionProtectedSSIM = zeros(frameCount,1);
+encryptionBackgroundMSE = zeros(frameCount,1);
+encryptionFullSSIM = zeros(frameCount,1);
+decryptionProtectedMSE = zeros(frameCount,1);
+decryptionProtectedPSNR = zeros(frameCount,1);
+decryptionProtectedSSIM = zeros(frameCount,1);
+decryptionFullMSE = zeros(frameCount,1);
+decryptionFullPSNR = zeros(frameCount,1);
+decryptionFullSSIM = zeros(frameCount,1);
+decryptionBackgroundMSE = zeros(frameCount,1);
+exactYRecoveryPct = decTable.ExactYRecoveryPercentage;
+encryptionBackgroundExact = false(frameCount,1);
+decryptionBackgroundExact = false(frameCount,1);
+
+% Aggregate counters for NPCR/UACI on the protected pixels.
+npcrChangedCount = 0;
+uaciAbsoluteDifferenceSum = 0;
+keySensitivityPixelCount = 0;
+
+fprintf('\nEvaluating lossless PNG frames...\n');
+for n = 1:frameCount
+    original = imread(fullfile(originalFolder, originalFiles(n).name));
+    encrypted = imread(fullfile(encryptedFolder, encryptedFiles(n).name));
+    decrypted = imread(fullfile(decryptedFolder, decryptedFiles(n).name));
+    maskImage = imread(fullfile(maskFolder, maskFiles(n).name));
+    if ndims(maskImage) == 3
+        maskImage = rgb2gray(maskImage);
+    end
+    mask = maskImage > 0;
+
+    if ~isequal(size(original), [H W 3]) || ...
+       ~isequal(size(encrypted), [H W 3]) || ...
+       ~isequal(size(decrypted), [H W 3]) || ~isequal(size(mask), [H W])
+        error('Dimension mismatch in frame %d.', n);
+    end
+
+    rgbMask = repmat(mask, [1 1 3]);
+    backgroundRGBMask = ~rgbMask;
+    protectedPct(n) = 100 * nnz(mask) / numel(mask);
+
+    % Encryption distortion inside protected pixels.
+    e = double(original(rgbMask)) - double(encrypted(rgbMask));
+    encryptionProtectedMSE(n) = mean(e.^2);
+    encryptionProtectedPSNR(n) = localPSNR(encryptionProtectedMSE(n));
+
+    % The encryption implementation should not change pixels outside mask.
+    eb = double(original(backgroundRGBMask)) - double(encrypted(backgroundRGBMask));
+    if isempty(eb), encryptionBackgroundMSE(n) = 0;
+    else, encryptionBackgroundMSE(n) = mean(eb.^2); end
+    encryptionBackgroundExact(n) = isequal( ...
+        original(backgroundRGBMask), encrypted(backgroundRGBMask));
+
+    % Decryption reconstruction quality inside protected pixels and overall.
+    d = double(original(rgbMask)) - double(decrypted(rgbMask));
+    if isempty(d), decryptionProtectedMSE(n) = 0;
+    else, decryptionProtectedMSE(n) = mean(d.^2); end
+    decryptionProtectedPSNR(n) = localPSNR(decryptionProtectedMSE(n));
+
+    df = double(original) - double(decrypted);
+    decryptionFullMSE(n) = mean(df(:).^2);
+    decryptionFullPSNR(n) = localPSNR(decryptionFullMSE(n));
+
+    db = double(original(backgroundRGBMask)) - double(decrypted(backgroundRGBMask));
+    if isempty(db), decryptionBackgroundMSE(n) = 0;
+    else, decryptionBackgroundMSE(n) = mean(db.^2); end
+    decryptionBackgroundExact(n) = isequal( ...
+        original(backgroundRGBMask), decrypted(backgroundRGBMask));
+
+    % SSIM maps are computed on grayscale images; averages are sampled at
+    % the mask/background pixel centres to report region-specific SSIM.
+    grayOriginal = rgb2gray(original);
+    grayEncrypted = rgb2gray(encrypted);
+    grayDecrypted = rgb2gray(decrypted);
+
+    [encSSIM, encSSIMMap] = ssim(grayEncrypted, grayOriginal);
+    [decSSIM, decSSIMMap] = ssim(grayDecrypted, grayOriginal);
+    encryptionFullSSIM(n) = encSSIM;
+    decryptionFullSSIM(n) = decSSIM;
+
+    if any(mask(:))
+        encryptionProtectedSSIM(n) = mean(encSSIMMap(mask), 'omitnan');
+        decryptionProtectedSSIM(n) = mean(decSSIMMap(mask), 'omitnan');
+    else
+        encryptionProtectedSSIM(n) = NaN;
+        decryptionProtectedSSIM(n) = NaN;
+    end
+
+    % Key-sensitivity experiment: compare the normal ciphertext to a
+    % ciphertext generated after flipping exactly one key bit. XOR with 2
+    % changes one bit while retaining an odd parameter value.
+    originalYCbCr = rgb2ycbcr(original);
+    originalY = originalYCbCr(:,:,1);
+    currentKeys = squeeze(secretKeysByFrame(n,:,:));
+    changedKeys = currentKeys;
+    changedKeys(1,1) = bitxor(changedKeys(1,1), uint8(2));
+
+    if any(mask(:))
+        cipherA = localEncryptProtectedY(originalY, mask, currentKeys);
+        cipherB = localEncryptProtectedY(originalY, mask, changedKeys);
+        diffValues = abs(double(cipherA) - double(cipherB));
+        npcrChangedCount = npcrChangedCount + nnz(diffValues ~= 0);
+        uaciAbsoluteDifferenceSum = uaciAbsoluteDifferenceSum + sum(diffValues);
+        keySensitivityPixelCount = keySensitivityPixelCount + numel(diffValues);
+    end
+
+    if mod(n,25) == 0 || n == 1 || n == frameCount
+        fprintf('Evaluated frame %d of %d\n', n, frameCount);
+    end
+end
+
+%% STEP 5: BUILD AND SAVE PER-FRAME CSV
+FrameNumber = (1:frameCount)';
+perFrameTable = table(FrameNumber, protectedPct, encryptionProtectedMSE, ...
+    encryptionProtectedPSNR, encryptionProtectedSSIM, encryptionBackgroundMSE, ...
+    encryptionFullSSIM, decryptionProtectedMSE, decryptionProtectedPSNR, ...
+    decryptionProtectedSSIM, decryptionFullMSE, decryptionFullPSNR, ...
+    decryptionFullSSIM, decryptionBackgroundMSE, exactYRecoveryPct, ...
+    encryptionBackgroundExact, decryptionBackgroundExact, ...
+    'VariableNames', {'FrameNumber','ProtectedPercentage', ...
+    'EncryptedRegionMSE','EncryptedRegionPSNR_dB','EncryptedRegionSSIM', ...
+    'EncryptedBackgroundMSE','EncryptedFullFrameSSIM', ...
+    'DecryptedRegionMSE','DecryptedRegionPSNR_dB','DecryptedRegionSSIM', ...
+    'DecryptedFullFrameMSE','DecryptedFullFramePSNR_dB', ...
+    'DecryptedFullFrameSSIM','DecryptedBackgroundMSE', ...
+    'ExactYRecoveryPercentage','EncryptionBackgroundExact', ...
+    'DecryptionBackgroundExact'});
+writetable(perFrameTable, fullfile(outputFolder, 'per_frame_performance.csv'));
+
+%% STEP 6: CALCULATE KEY-SENSITIVITY METRICS
+if keySensitivityPixelCount > 0
+    NPCR_percent = 100 * npcrChangedCount / keySensitivityPixelCount;
+    UACI_percent = 100 * uaciAbsoluteDifferenceSum / ...
+        (255 * keySensitivityPixelCount);
+else
+    NPCR_percent = NaN;
+    UACI_percent = NaN;
+end
+
+%% STEP 7: SUMMARIZE PROCESSING TIMES
+meanYOLOTime = NaN; totalYOLOTime = NaN;
+meanEncryptionTime = NaN; totalEncryptionTime = NaN;
+meanDecryptionTime = NaN; totalDecryptionTime = NaN;
+if ismember('inference_time_seconds', segTable.Properties.VariableNames)
+    meanYOLOTime = mean(segTable.inference_time_seconds);
+    totalYOLOTime = sum(segTable.inference_time_seconds);
+end
+if ismember('ProcessingTimeSeconds', encTable.Properties.VariableNames)
+    meanEncryptionTime = mean(encTable.ProcessingTimeSeconds);
+    totalEncryptionTime = sum(encTable.ProcessingTimeSeconds);
+end
+if ismember('ProcessingTimeSeconds', decTable.Properties.VariableNames)
+    meanDecryptionTime = mean(decTable.ProcessingTimeSeconds);
+    totalDecryptionTime = sum(decTable.ProcessingTimeSeconds);
+end
+
+%% STEP 8: EVALUATE MP4 FILES AND STORAGE OVERHEAD
+originalMP4 = fullfile(reconstructionFolder, 'original_video.mp4');
+encryptedMP4 = fullfile(reconstructionFolder, 'encrypted_video.mp4');
+decryptedMP4 = fullfile(reconstructionFolder, 'decrypted_video.mp4');
+mp4EvaluationAvailable = isfile(originalMP4) && isfile(encryptedMP4) && isfile(decryptedMP4);
+
+originalSizeMB = NaN; encryptedSizeMB = NaN; decryptedSizeMB = NaN;
+encryptedSizeOverheadPct = NaN; decryptedSizeDifferencePct = NaN;
+mp4OriginalEncryptedProtectedPSNR = NaN;
+mp4OriginalEncryptedBackgroundPSNR = NaN;
+mp4OriginalDecryptedFullPSNR = NaN;
+mp4OriginalDecryptedFullSSIM = NaN;
+mp4FramesCompared = 0;
+
+if mp4EvaluationAvailable
+    info = dir(originalMP4); originalSizeMB = info.bytes / (1024^2);
+    info = dir(encryptedMP4); encryptedSizeMB = info.bytes / (1024^2);
+    info = dir(decryptedMP4); decryptedSizeMB = info.bytes / (1024^2);
+    encryptedSizeOverheadPct = 100 * (encryptedSizeMB - originalSizeMB) / originalSizeMB;
+    decryptedSizeDifferencePct = 100 * (decryptedSizeMB - originalSizeMB) / originalSizeMB;
+
+    fprintf('\nEvaluating decoded MP4 videos (lossy H.264 stage)...\n');
+    vrO = VideoReader(originalMP4);
+    vrE = VideoReader(encryptedMP4);
+    vrD = VideoReader(decryptedMP4);
+
+    mp4EncProtectedMSE = zeros(frameCount,1);
+    mp4EncBackgroundMSE = zeros(frameCount,1);
+    mp4DecFullMSE = zeros(frameCount,1);
+    mp4DecFullSSIM = zeros(frameCount,1);
+
+    n = 0;
+    while hasFrame(vrO) && hasFrame(vrE) && hasFrame(vrD)
+        n = n + 1;
+        if n > frameCount
+            error('MP4 contains more frames than the source PNG sequences.');
+        end
+        fO = readFrame(vrO);
+        fE = readFrame(vrE);
+        fD = readFrame(vrD);
+        if ndims(fO) == 2, fO = repmat(fO,[1 1 3]); end
+        if ndims(fE) == 2, fE = repmat(fE,[1 1 3]); end
+        if ndims(fD) == 2, fD = repmat(fD,[1 1 3]); end
+        if ~isequal(size(fO),[H W 3]) || ~isequal(size(fE),[H W 3]) || ...
+                ~isequal(size(fD),[H W 3])
+            error('Decoded MP4 frame dimensions differ at frame %d.', n);
+        end
+
+        m = imread(fullfile(maskFolder, maskFiles(n).name));
+        if ndims(m) == 3, m = rgb2gray(m); end
+        m = m > 0;
+        rm = repmat(m,[1 1 3]);
+        bg = ~rm;
+
+        q = double(fO(rm)) - double(fE(rm));
+        if isempty(q), mp4EncProtectedMSE(n) = 0;
+        else, mp4EncProtectedMSE(n) = mean(q.^2); end
+
+        q = double(fO(bg)) - double(fE(bg));
+        if isempty(q), mp4EncBackgroundMSE(n) = 0;
+        else, mp4EncBackgroundMSE(n) = mean(q.^2); end
+
+        q = double(fO) - double(fD);
+        mp4DecFullMSE(n) = mean(q(:).^2);
+        mp4DecFullSSIM(n) = ssim(rgb2gray(fD), rgb2gray(fO));
+
+        if mod(n,50) == 0 || n == 1 || n == frameCount
+            fprintf('Compared MP4 frame %d of %d\n', n, frameCount);
+        end
+    end
+    mp4FramesCompared = n;
+    if n ~= frameCount
+        error('MP4 frame count mismatch. Expected %d, compared %d.', frameCount, n);
+    end
+
+    mp4OriginalEncryptedProtectedPSNR = localPSNR(mean(mp4EncProtectedMSE));
+    mp4OriginalEncryptedBackgroundPSNR = localPSNR(mean(mp4EncBackgroundMSE));
+    mp4OriginalDecryptedFullPSNR = localPSNR(mean(mp4DecFullMSE));
+    mp4OriginalDecryptedFullSSIM = mean(mp4DecFullSSIM);
+
+    mp4Table = table((1:frameCount)', mp4EncProtectedMSE, mp4EncBackgroundMSE, ...
+        mp4DecFullMSE, mp4DecFullSSIM, 'VariableNames', ...
+        {'FrameNumber','MP4EncryptedRegionMSE','MP4EncryptedBackgroundMSE', ...
+        'MP4DecryptedFullFrameMSE','MP4DecryptedFullFrameSSIM'});
+    writetable(mp4Table, fullfile(outputFolder, 'mp4_compression_per_frame.csv'));
+else
+    warning('One or more reconstructed MP4 files are missing. MP4 evaluation skipped.');
+end
+
+%% STEP 9: AGGREGATE RESULTS
+meanProtectedPct = mean(protectedPct);
+meanEncRegionMSE = mean(encryptionProtectedMSE);
+meanEncRegionPSNR = mean(encryptionProtectedPSNR);
+meanEncRegionSSIM = mean(encryptionProtectedSSIM, 'omitnan');
+meanEncBackgroundMSE = mean(encryptionBackgroundMSE);
+meanEncFullSSIM = mean(encryptionFullSSIM);
+meanDecRegionMSE = mean(decryptionProtectedMSE);
+meanDecRegionPSNR = mean(decryptionProtectedPSNR);
+meanDecRegionSSIM = mean(decryptionProtectedSSIM, 'omitnan');
+meanDecFullMSE = mean(decryptionFullMSE);
+meanDecFullPSNR = mean(decryptionFullPSNR);
+meanDecFullSSIM = mean(decryptionFullSSIM);
+meanDecBackgroundMSE = mean(decryptionBackgroundMSE);
+meanExactYRecoveryPct = mean(exactYRecoveryPct);
+encryptionBackgroundExactRate = 100 * mean(encryptionBackgroundExact);
+decryptionBackgroundExactRate = 100 * mean(decryptionBackgroundExact);
+
+Metric = [ ...
+    "Frames processed"; ...
+    "Average protected area (%)"; ...
+    "Encrypted region MSE (PNG frames)"; ...
+    "Encrypted region PSNR (dB, PNG frames)"; ...
+    "Encrypted region SSIM (grayscale map)"; ...
+    "Encrypted background MSE (PNG frames)"; ...
+    "Encryption background exact frames (%)"; ...
+    "Decrypted region MSE (PNG frames)"; ...
+    "Decrypted region PSNR (dB, PNG frames)"; ...
+    "Decrypted region SSIM (grayscale map)"; ...
+    "Decrypted full-frame MSE (PNG frames)"; ...
+    "Decrypted full-frame PSNR (dB, PNG frames)"; ...
+    "Decrypted full-frame SSIM (grayscale)"; ...
+    "Decrypted background MSE (PNG frames)"; ...
+    "Decryption background exact frames (%)"; ...
+    "Exact protected Y recovery (%)"; ...
+    "NPCR with one-bit key change (%)"; ...
+    "UACI with one-bit key change (%)"; ...
+    "YOLO total inference time (s)"; ...
+    "YOLO average inference time per frame (s)"; ...
+    "Encryption total frame time (s)"; ...
+    "Encryption average frame time (s)"; ...
+    "Decryption total frame time (s)"; ...
+    "Decryption average frame time (s)"; ...
+    "Original MP4 size (MB)"; ...
+    "Encrypted MP4 size (MB)"; ...
+    "Decrypted MP4 size (MB)"; ...
+    "Encrypted MP4 size overhead vs original (%)"; ...
+    "Decrypted MP4 size difference vs original (%)"; ...
+    "MP4 frames compared"; ...
+    "MP4 encrypted-region PSNR vs original (dB)"; ...
+    "MP4 encrypted-background PSNR vs original (dB)"; ...
+    "MP4 decrypted full-frame PSNR vs original (dB)"; ...
+    "MP4 decrypted full-frame SSIM vs original" ];
+
+Value = [ ...
+    frameCount; meanProtectedPct; meanEncRegionMSE; meanEncRegionPSNR; ...
+    meanEncRegionSSIM; meanEncBackgroundMSE; encryptionBackgroundExactRate; ...
+    meanDecRegionMSE; meanDecRegionPSNR; meanDecRegionSSIM; meanDecFullMSE; ...
+    meanDecFullPSNR; meanDecFullSSIM; meanDecBackgroundMSE; ...
+    decryptionBackgroundExactRate; meanExactYRecoveryPct; NPCR_percent; UACI_percent; ...
+    totalYOLOTime; meanYOLOTime; totalEncryptionTime; meanEncryptionTime; ...
+    totalDecryptionTime; meanDecryptionTime; originalSizeMB; encryptedSizeMB; ...
+    decryptedSizeMB; encryptedSizeOverheadPct; decryptedSizeDifferencePct; ...
+    mp4FramesCompared; mp4OriginalEncryptedProtectedPSNR; ...
+    mp4OriginalEncryptedBackgroundPSNR; mp4OriginalDecryptedFullPSNR; ...
+    mp4OriginalDecryptedFullSSIM ];
+
+summaryTable = table(Metric, Value);
+writetable(summaryTable, fullfile(outputFolder, 'performance_summary.csv'));
+
+%% STEP 10: CREATE PLOTS
+fig = figure('Visible','off','Position',[100 100 1400 900]);
+tiledlayout(2,2,'TileSpacing','compact','Padding','compact');
+nexttile;
+plot(FrameNumber, protectedPct, 'LineWidth', 1);
+xlabel('Frame number'); ylabel('Protected area (%)');
+title('YOLO Privacy Mask Coverage'); grid on;
+nexttile;
+plot(FrameNumber, encryptionProtectedPSNR, 'LineWidth', 1);
+xlabel('Frame number'); ylabel('PSNR (dB)');
+title('Encrypted-region Distortion'); grid on;
+nexttile;
+plot(FrameNumber, decryptionProtectedPSNR, 'LineWidth', 1);
+xlabel('Frame number'); ylabel('PSNR (dB)');
+title('Decrypted-region Reconstruction Quality'); grid on;
+nexttile;
+plot(FrameNumber, exactYRecoveryPct, 'LineWidth', 1);
+xlabel('Frame number'); ylabel('Exact Y recovery (%)');
+title('Exact Luminance Recovery'); ylim([0 105]); grid on;
+exportgraphics(fig, fullfile(outputFolder, 'performance_plots.png'), 'Resolution', 180);
+close(fig);
+
+%% STEP 11: WRITE HUMAN-READABLE REPORT
+reportPath = fullfile(outputFolder, 'performance_evaluation_report.txt');
+fid = fopen(reportPath, 'w');
+if fid ~= -1
+    fprintf(fid, 'PIXEL-LEVEL VIDEO ENCRYPTION - PERFORMANCE EVALUATION\n');
+    fprintf(fid, '====================================================\n\n');
+    fprintf(fid, 'Frames evaluated: %d\n', frameCount);
+    fprintf(fid, 'Frame resolution: %d x %d\n\n', W, H);
+    fprintf(fid, 'LOSSLESS PNG FRAME EVALUATION\n');
+    fprintf(fid, 'Average protected area: %.4f%%\n', meanProtectedPct);
+    fprintf(fid, 'Encrypted-region MSE: %.10f\n', meanEncRegionMSE);
+    fprintf(fid, 'Encrypted-region PSNR: %.6f dB\n', meanEncRegionPSNR);
+    fprintf(fid, 'Encrypted-region SSIM: %.6f\n', meanEncRegionSSIM);
+    fprintf(fid, 'Encrypted-background MSE: %.10f\n', meanEncBackgroundMSE);
+    fprintf(fid, 'Frames with exact encrypted background: %.4f%%\n', encryptionBackgroundExactRate);
+    fprintf(fid, 'Decrypted-region MSE: %.10f\n', meanDecRegionMSE);
+    fprintf(fid, 'Decrypted-region PSNR: %.6f dB\n', meanDecRegionPSNR);
+    fprintf(fid, 'Decrypted-region SSIM: %.6f\n', meanDecRegionSSIM);
+    fprintf(fid, 'Decrypted full-frame MSE: %.10f\n', meanDecFullMSE);
+    fprintf(fid, 'Decrypted full-frame PSNR: %.6f dB\n', meanDecFullPSNR);
+    fprintf(fid, 'Decrypted full-frame SSIM: %.6f\n', meanDecFullSSIM);
+    fprintf(fid, 'Decrypted-background MSE: %.10f\n', meanDecBackgroundMSE);
+    fprintf(fid, 'Frames with exact decrypted background: %.4f%%\n', decryptionBackgroundExactRate);
+    fprintf(fid, 'Exact protected Y recovery: %.6f%%\n\n', meanExactYRecoveryPct);
+    fprintf(fid, 'KEY SENSITIVITY TEST\n');
+    fprintf(fid, 'NPCR (one-bit key difference): %.6f%%\n', NPCR_percent);
+    fprintf(fid, 'UACI (one-bit key difference): %.6f%%\n', UACI_percent);
+    fprintf(fid, ['The changed key is produced by flipping one bit in one odd ' ...
+        'parameter per frame. NPCR/UACI are statistical indicators only.\n\n']);
+    fprintf(fid, 'PROCESSING TIME\n');
+    fprintf(fid, 'YOLO total inference time: %.6f s\n', totalYOLOTime);
+    fprintf(fid, 'YOLO mean inference time/frame: %.6f s\n', meanYOLOTime);
+    fprintf(fid, 'Encryption total frame time: %.6f s\n', totalEncryptionTime);
+    fprintf(fid, 'Encryption mean frame time: %.6f s\n', meanEncryptionTime);
+    fprintf(fid, 'Decryption total frame time: %.6f s\n', totalDecryptionTime);
+    fprintf(fid, 'Decryption mean frame time: %.6f s\n\n', meanDecryptionTime);
+    fprintf(fid, 'MP4 STORAGE AND COMPRESSION EVALUATION\n');
+    fprintf(fid, 'Original MP4 size: %.4f MB\n', originalSizeMB);
+    fprintf(fid, 'Encrypted MP4 size: %.4f MB\n', encryptedSizeMB);
+    fprintf(fid, 'Decrypted MP4 size: %.4f MB\n', decryptedSizeMB);
+    fprintf(fid, 'Encrypted MP4 storage overhead vs reconstructed original: %.6f%%\n', encryptedSizeOverheadPct);
+    fprintf(fid, 'Decrypted MP4 size difference vs reconstructed original: %.6f%%\n', decryptedSizeDifferencePct);
+    fprintf(fid, 'MP4 frames compared: %d\n', mp4FramesCompared);
+    fprintf(fid, 'MP4 encrypted-region PSNR vs original: %.6f dB\n', mp4OriginalEncryptedProtectedPSNR);
+    fprintf(fid, 'MP4 encrypted-background PSNR vs original: %.6f dB\n', mp4OriginalEncryptedBackgroundPSNR);
+    fprintf(fid, 'MP4 decrypted full-frame PSNR vs original: %.6f dB\n', mp4OriginalDecryptedFullPSNR);
+    fprintf(fid, 'MP4 decrypted full-frame SSIM vs original: %.6f\n\n', mp4OriginalDecryptedFullSSIM);
+    fprintf(fid, 'LIMITATIONS\n');
+    fprintf(fid, ['MP4 comparison is performed after separately encoding original, encrypted, ' ...
+        'and decrypted PNG sequences with H.264.\n']);
+    fprintf(fid, ['This does not test decryption from a lossy-compressed encrypted MP4. ' ...
+        'Exact decryption used lossless sidecar components.\n']);
+    fprintf(fid, ['YOLO segmentation quality has not been measured against manually ' ...
+        'annotated ground-truth masks.\n']);
+    fprintf(fid, ['NPCR/UACI do not prove cryptographic security. This MATLAB implementation ' ...
+        'does not implement CP-ABE or certified production cryptography.\n']);
+    fclose(fid);
+end
+
+%% STEP 12: DISPLAY SUMMARY
+fprintf('\n==========================================================\n');
+fprintf(' PERFORMANCE EVALUATION COMPLETED\n');
+fprintf('==========================================================\n');
+fprintf('Frames evaluated: %d\n', frameCount);
+fprintf('Average protected area: %.2f%%\n', meanProtectedPct);
+fprintf('Encrypted-region PSNR: %.4f dB\n', meanEncRegionPSNR);
+fprintf('Encrypted-region SSIM: %.4f\n', meanEncRegionSSIM);
+fprintf('Decrypted-region PSNR: %.4f dB\n', meanDecRegionPSNR);
+fprintf('Decrypted-region SSIM: %.4f\n', meanDecRegionSSIM);
+fprintf('Decrypted full-frame PSNR: %.4f dB\n', meanDecFullPSNR);
+fprintf('Decrypted full-frame SSIM: %.4f\n', meanDecFullSSIM);
+fprintf('Exact protected Y recovery: %.2f%%\n', meanExactYRecoveryPct);
+fprintf('Encryption background exact frames: %.2f%%\n', encryptionBackgroundExactRate);
+fprintf('Decryption background exact frames: %.2f%%\n', decryptionBackgroundExactRate);
+fprintf('NPCR (one-bit key change): %.4f%%\n', NPCR_percent);
+fprintf('UACI (one-bit key change): %.4f%%\n', UACI_percent);
+fprintf('Encrypted MP4 size overhead: %.2f%%\n', encryptedSizeOverheadPct);
+if mp4EvaluationAvailable
+    fprintf('MP4 decrypted PSNR: %.4f dB\n', mp4OriginalDecryptedFullPSNR);
+    fprintf('MP4 decrypted SSIM: %.4f\n', mp4OriginalDecryptedFullSSIM);
+end
+fprintf('\nResults saved in:\n%s\n', outputFolder);
+fprintf('1. per_frame_performance.csv\n');
+fprintf('2. mp4_compression_per_frame.csv (if MP4 inputs are present)\n');
+fprintf('3. performance_summary.csv\n');
+fprintf('4. performance_plots.png\n');
+fprintf('5. performance_evaluation_report.txt\n');
+fprintf('==========================================================\n');
+
+%% LOCAL FUNCTION 1: CALCULATE PSNR FROM MSE
+function value = localPSNR(mseValue)
+    if mseValue == 0
+        value = Inf;
+    else
+        value = 10 * log10(255^2 / mseValue);
+    end
+end
+
+%% LOCAL FUNCTION 2: ENCRYPT ONLY THE MASKED Y PIXELS
+function cipherValues = localEncryptProtectedY(originalY, mask, keys)
+    indices = find(mask);
+    [H, W] = size(originalY);
+    [r, c] = ind2sub([H W], indices);
+    r = double(r) - 1; % zero-based coordinates used by the paper
+    c = double(c) - 1;
+    values = double(originalY(indices));
+
+    for s = 1:4
+        k1 = double(keys(s,1));
+        k2 = double(keys(s,2));
+        k3 = double(keys(s,3));
+        k4 = double(keys(s,4));
+        k5 = double(keys(s,5));
+        X = mod(k2 .* r - k3, 256);
+        Yterm = mod(k4 .* c - k5, 256);
+        keyValues = mod(k1 .* (mod(X.^2,256) + mod(Yterm.^2,256)), 256);
+        values = mod(keyValues - values, 256);
+    end
+    cipherValues = uint8(values);
+end

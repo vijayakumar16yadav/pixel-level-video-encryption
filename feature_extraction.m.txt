@@ -1,0 +1,380 @@
+%% FEATURE EXTRACTION
+% Project: Pixel-Level Video Encryption for Privacy Protection
+%
+% This script processes every extracted RGB frame and calculates six
+% pixel-level feature maps:
+%   1. Y  - luminance
+%   2. Cb - blue-difference chrominance
+%   3. Cr - red-difference chrominance
+%   4. G  - Sobel gradient magnitude
+%   5. T  - local standard deviation (5-by-5 neighbourhood)
+%   6. D  - absolute frame-to-frame luminance difference
+%
+% The script processes one frame at a time to reduce RAM usage.
+% It saves per-frame feature statistics in a CSV file and saves a
+% visualization of the six feature maps for frame 2 (or frame 1 if the
+% video contains only one frame). It does not save all full-resolution
+% feature maps, which would create very large output files.
+
+clc;
+close all;
+
+%% 1. PROJECT PATHS
+
+% This script must be saved in the main VideoEncryptionProject folder.
+projectFolder = fileparts(mfilename('fullpath'));
+
+% Fallback in case MATLAB cannot identify the script's path.
+if isempty(projectFolder)
+    projectFolder = pwd;
+end
+
+frameFolder = fullfile(projectFolder, 'extracted_frames');
+resultsFolder = fullfile(projectFolder, 'feature_extraction_results');
+
+if ~isfolder(frameFolder)
+    error(['The extracted_frames folder was not found. ' ...
+        'Check that feature_extraction.m is saved in the main project folder.']);
+end
+
+if ~isfolder(resultsFolder)
+    mkdir(resultsFolder);
+end
+
+%% 2. FIND AND SORT ALL EXTRACTED FRAMES
+
+frameFiles = dir(fullfile(frameFolder, 'frame_*.png'));
+
+if isempty(frameFiles)
+    error('No files matching frame_*.png were found in extracted_frames.');
+end
+
+% Sort filenames so that frames are processed in their video order.
+[~, sortIndex] = sort({frameFiles.name});
+frameFiles = frameFiles(sortIndex);
+
+numFrames = numel(frameFiles);
+
+fprintf('\n===============================================\n');
+fprintf(' PIXEL-LEVEL VIDEO FEATURE EXTRACTION\n');
+fprintf('===============================================\n');
+fprintf('Frames found: %d\n', numFrames);
+
+%% 3. CHECK FRAME DIMENSIONS
+
+firstFrameCheck = imread(fullfile(frameFolder, frameFiles(1).name));
+
+if ndims(firstFrameCheck) ~= 3 || size(firstFrameCheck, 3) ~= 3
+    error('The extracted frames must be RGB images with three channels.');
+end
+
+frameHeight = size(firstFrameCheck, 1);
+frameWidth = size(firstFrameCheck, 2);
+
+fprintf('Frame resolution: %d x %d pixels\n', frameWidth, frameHeight);
+
+% Use the second frame for the feature-map visualization because the
+% first frame has no previous frame for a temporal-difference calculation.
+visualizationFrameIndex = min(2, numFrames);
+
+%% 4. PREALLOCATE PER-FRAME STATISTICS
+
+frameNumber = (1:numFrames)';
+frameName = strings(numFrames, 1);
+
+% Each feature has mean, standard deviation, minimum and maximum values.
+meanY = zeros(numFrames, 1);       stdY = zeros(numFrames, 1);
+minY = zeros(numFrames, 1);        maxY = zeros(numFrames, 1);
+
+meanCb = zeros(numFrames, 1);      stdCb = zeros(numFrames, 1);
+minCb = zeros(numFrames, 1);       maxCb = zeros(numFrames, 1);
+
+meanCr = zeros(numFrames, 1);      stdCr = zeros(numFrames, 1);
+minCr = zeros(numFrames, 1);       maxCr = zeros(numFrames, 1);
+
+meanGradient = zeros(numFrames, 1); stdGradient = zeros(numFrames, 1);
+minGradient = zeros(numFrames, 1);  maxGradient = zeros(numFrames, 1);
+
+meanTexture = zeros(numFrames, 1); stdTexture = zeros(numFrames, 1);
+minTexture = zeros(numFrames, 1);  maxTexture = zeros(numFrames, 1);
+
+meanTemporal = zeros(numFrames, 1); stdTemporal = zeros(numFrames, 1);
+minTemporal = zeros(numFrames, 1);  maxTemporal = zeros(numFrames, 1);
+
+% Only one previous luminance frame is retained for temporal difference.
+previousY = [];
+
+% Variables for retaining one frame's feature maps for visualization.
+sampleRGB = [];
+sampleY = [];
+sampleCb = [];
+sampleCr = [];
+sampleGradient = [];
+sampleTexture = [];
+sampleTemporal = [];
+
+%% 5. PROCESS EVERY FRAME AND CALCULATE THE SIX FEATURES
+
+totalTimer = tic;
+
+for k = 1:numFrames
+
+    % 5.1 Read the current RGB frame.
+    currentFramePath = fullfile(frameFolder, frameFiles(k).name);
+    rgbFrame = imread(currentFramePath);
+
+    if ndims(rgbFrame) ~= 3 || size(rgbFrame, 3) ~= 3
+        error('Frame %s is not a three-channel RGB image.', frameFiles(k).name);
+    end
+
+    if size(rgbFrame, 1) ~= frameHeight || size(rgbFrame, 2) ~= frameWidth
+        error('Frame %s has a different resolution from the first frame.', ...
+            frameFiles(k).name);
+    end
+
+    frameName(k) = string(frameFiles(k).name);
+
+    % Convert the RGB data to single precision. Values are represented
+    % in a normalized floating-point format for image calculations.
+    rgbSingle = im2single(rgbFrame);
+
+    % 5.2 FEATURE 1, 2 and 3: YCbCr colour features.
+    ycbcrFrame = rgb2ycbcr(rgbSingle);
+
+    Y = ycbcrFrame(:, :, 1);   % Luminance
+    Cb = ycbcrFrame(:, :, 2);  % Blue-difference chrominance
+    Cr = ycbcrFrame(:, :, 3);  % Red-difference chrominance
+
+    % 5.3 FEATURE 4: Sobel gradient magnitude, calculated from luminance.
+    gradientMagnitude = imgradient(Y, 'sobel');
+
+    % 5.4 FEATURE 5: Local texture using a 5-by-5 neighbourhood.
+    textureNeighborhood = true(5);
+    textureMap = stdfilt(Y, textureNeighborhood);
+
+    % 5.5 FEATURE 6: Absolute luminance difference from the previous frame.
+    % The first frame is assigned zeros because no previous frame exists.
+    if isempty(previousY)
+        temporalDifference = zeros(size(Y), 'like', Y);
+    else
+        temporalDifference = abs(Y - previousY);
+    end
+
+    %% 6. RECORD STATISTICS FOR THIS FRAME
+
+    meanY(k) = mean(Y(:));
+    stdY(k) = std(Y(:));
+    minY(k) = min(Y(:));
+    maxY(k) = max(Y(:));
+
+    meanCb(k) = mean(Cb(:));
+    stdCb(k) = std(Cb(:));
+    minCb(k) = min(Cb(:));
+    maxCb(k) = max(Cb(:));
+
+    meanCr(k) = mean(Cr(:));
+    stdCr(k) = std(Cr(:));
+    minCr(k) = min(Cr(:));
+    maxCr(k) = max(Cr(:));
+
+    meanGradient(k) = mean(gradientMagnitude(:));
+    stdGradient(k) = std(gradientMagnitude(:));
+    minGradient(k) = min(gradientMagnitude(:));
+    maxGradient(k) = max(gradientMagnitude(:));
+
+    meanTexture(k) = mean(textureMap(:));
+    stdTexture(k) = std(textureMap(:));
+    minTexture(k) = min(textureMap(:));
+    maxTexture(k) = max(textureMap(:));
+
+    meanTemporal(k) = mean(temporalDifference(:));
+    stdTemporal(k) = std(temporalDifference(:));
+    minTemporal(k) = min(temporalDifference(:));
+    maxTemporal(k) = max(temporalDifference(:));
+
+    %% 7. KEEP THE SAMPLE FRAME'S MAPS FOR THE VISUALIZATION
+
+    if k == visualizationFrameIndex
+        sampleRGB = rgbFrame;
+        sampleY = Y;
+        sampleCb = Cb;
+        sampleCr = Cr;
+        sampleGradient = gradientMagnitude;
+        sampleTexture = textureMap;
+        sampleTemporal = temporalDifference;
+    end
+
+    % Keep current luminance for comparison with the next frame.
+    previousY = Y;
+
+    % Display progress periodically.
+    if k == 1 || k == numFrames || mod(k, 25) == 0
+        fprintf('Processed frame %d of %d\n', k, numFrames);
+    end
+end
+
+processingTimeSeconds = toc(totalTimer);
+
+%% 8. CREATE AND SAVE THE PER-FRAME FEATURE SUMMARY CSV
+
+featureSummary = table( ...
+    frameNumber, frameName, ...
+    meanY, stdY, minY, maxY, ...
+    meanCb, stdCb, minCb, maxCb, ...
+    meanCr, stdCr, minCr, maxCr, ...
+    meanGradient, stdGradient, minGradient, maxGradient, ...
+    meanTexture, stdTexture, minTexture, maxTexture, ...
+    meanTemporal, stdTemporal, minTemporal, maxTemporal);
+
+summaryFile = fullfile(resultsFolder, 'feature_summary.csv');
+writetable(featureSummary, summaryFile);
+
+%% 9. SAVE A VISUALIZATION OF THE SIX FEATURE MAPS
+
+sampleFrameNumber = visualizationFrameIndex;
+
+featureFigure = figure( ...
+    'Name', 'Six Feature Maps', ...
+    'Color', 'white', ...
+    'Position', [100, 100, 1500, 800]);
+
+tiledlayout(2, 4, 'TileSpacing', 'compact', 'Padding', 'compact');
+
+nexttile;
+imshow(sampleRGB);
+title(sprintf('Original RGB - Frame %d', sampleFrameNumber));
+
+nexttile;
+imshow(sampleY, []);
+title('1. Y - Luminance');
+
+nexttile;
+imshow(sampleCb, []);
+title('2. Cb - Blue Chrominance');
+
+nexttile;
+imshow(sampleCr, []);
+title('3. Cr - Red Chrominance');
+
+nexttile;
+imshow(sampleGradient, []);
+title('4. Sobel Gradient Magnitude');
+
+nexttile;
+imshow(sampleTexture, []);
+title('5. Local Texture (5 x 5)');
+
+nexttile;
+imshow(sampleTemporal, []);
+title('6. Temporal Luminance Difference');
+
+nexttile;
+axis off;
+text(0.02, 0.85, sprintf(['Frame: %d of %d\nResolution: %d x %d\n\n' ...
+    'Texture neighbourhood: 5 x 5\nGradient operator: Sobel\n' ...
+    'Temporal feature: absolute Y difference'], ...
+    sampleFrameNumber, numFrames, frameWidth, frameHeight), ...
+    'FontSize', 11, 'VerticalAlignment', 'top');
+
+sgtitle('Pixel-Level Feature Extraction Results');
+
+visualizationFile = fullfile(resultsFolder, ...
+    sprintf('feature_maps_frame_%04d.png', sampleFrameNumber));
+exportgraphics(featureFigure, visualizationFile, 'Resolution', 200);
+
+%% 10. PLOT MEAN FEATURE VALUES ACROSS ALL FRAMES
+
+summaryFigure = figure( ...
+    'Name', 'Feature Statistics Across Frames', ...
+    'Color', 'white', ...
+    'Position', [100, 100, 1300, 750]);
+
+tiledlayout(2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+
+nexttile;
+plot(frameNumber, meanY);
+xlabel('Frame Number'); ylabel('Mean Y');
+title('Mean Luminance'); grid on;
+
+nexttile;
+plot(frameNumber, meanCb);
+xlabel('Frame Number'); ylabel('Mean Cb');
+title('Mean Cb Chrominance'); grid on;
+
+nexttile;
+plot(frameNumber, meanCr);
+xlabel('Frame Number'); ylabel('Mean Cr');
+title('Mean Cr Chrominance'); grid on;
+
+nexttile;
+plot(frameNumber, meanGradient);
+xlabel('Frame Number'); ylabel('Mean Gradient');
+title('Mean Sobel Gradient'); grid on;
+
+nexttile;
+plot(frameNumber, meanTexture);
+xlabel('Frame Number'); ylabel('Mean Texture');
+title('Mean Local Texture'); grid on;
+
+nexttile;
+plot(frameNumber, meanTemporal);
+xlabel('Frame Number'); ylabel('Mean Difference');
+title('Mean Temporal Difference'); grid on;
+
+sgtitle('Mean Feature Values Across the Video');
+
+summaryPlotFile = fullfile(resultsFolder, ...
+    'feature_mean_values_over_frames.png');
+exportgraphics(summaryFigure, summaryPlotFile, 'Resolution', 200);
+
+%% 11. SAVE THE METHOD AND PARAMETER DETAILS
+
+parameterFile = fullfile(resultsFolder, ...
+    'feature_extraction_parameters.txt');
+
+fileID = fopen(parameterFile, 'w');
+if fileID == -1
+    warning('Could not create the feature extraction parameter text file.');
+else
+    fprintf(fileID, 'PIXEL-LEVEL VIDEO FEATURE EXTRACTION\n');
+    fprintf(fileID, '====================================\n\n');
+    fprintf(fileID, 'Input folder: extracted_frames\n');
+    fprintf(fileID, 'Frames processed: %d\n', numFrames);
+    fprintf(fileID, 'Frame width: %d pixels\n', frameWidth);
+    fprintf(fileID, 'Frame height: %d pixels\n', frameHeight);
+    fprintf(fileID, 'Processing precision: single\n');
+    fprintf(fileID, 'Processing strategy: one frame at a time\n\n');
+
+    fprintf(fileID, 'FEATURES\n');
+    fprintf(fileID, '1. Y: luminance channel from RGB-to-YCbCr conversion\n');
+    fprintf(fileID, '2. Cb: blue-difference chrominance channel\n');
+    fprintf(fileID, '3. Cr: red-difference chrominance channel\n');
+    fprintf(fileID, '4. Gradient: Sobel gradient magnitude calculated from Y\n');
+    fprintf(fileID, '5. Texture: local standard deviation using a 5-by-5 neighbourhood\n');
+    fprintf(fileID, '6. Temporal difference: absolute difference between current and previous Y frames\n');
+    fprintf(fileID, 'The temporal difference for the first frame is zero.\n\n');
+
+    fprintf(fileID, 'Processing time: %.3f seconds\n', processingTimeSeconds);
+    fprintf(fileID, '\nNOTE: Temporal difference is a brightness-change measure, not optical flow.\n');
+    fprintf(fileID, 'NOTE: These features do not, by themselves, identify or segment a person.\n');
+    fclose(fileID);
+end
+
+%% 12. DISPLAY FINAL SUMMARY
+
+fprintf('\n===============================================\n');
+fprintf(' FEATURE EXTRACTION COMPLETED\n');
+fprintf('===============================================\n');
+fprintf('Frames processed: %d\n', numFrames);
+fprintf('Frame resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('Features calculated: 6\n');
+fprintf('Processing time: %.3f seconds\n', processingTimeSeconds);
+fprintf('\nResults saved in:\n%s\n', resultsFolder);
+fprintf('\nOutput files:\n');
+fprintf('1. feature_summary.csv\n');
+fprintf('2. %s\n', sprintf('feature_maps_frame_%04d.png', sampleFrameNumber));
+fprintf('3. feature_mean_values_over_frames.png\n');
+fprintf('4. feature_extraction_parameters.txt\n');
+fprintf('\nAll six feature maps were calculated for every frame.\n');
+fprintf('Full-resolution maps are not individually saved; summary statistics\n');
+fprintf('and a representative feature-map visualization are saved instead.\n');

@@ -1,0 +1,45 @@
+clc;
+clear;
+
+% Project folder
+projectFolder = 'D:\Users\acer\Documents\MATLAB\VideoEncryptionProject';
+
+% Decrypted frames folder
+frameFolder = fullfile(projectFolder, ...
+    'full_video_decryption_authorized_results', ...
+    'decrypted_frames');
+
+% Output video
+outputVideo = fullfile(projectFolder, ...
+    'full_video_decryption_authorized_results', ...
+    'authorized_decrypted_video.mp4');
+
+% Get all PNG frames
+files = dir(fullfile(frameFolder, '*.png'));
+
+% Sort frames by filename
+[~, order] = sort({files.name});
+files = files(order);
+
+% Create video at original frame rate
+writer = VideoWriter(outputVideo, 'MPEG-4');
+writer.FrameRate = 24;
+writer.Quality = 95;
+
+open(writer);
+
+for k = 1:length(files)
+
+    frame = imread(fullfile(frameFolder, files(k).name));
+
+    writeVideo(writer, frame);
+
+    if mod(k, 50) == 0 || k == length(files)
+        fprintf('Written %d of %d frames\n', k, length(files));
+    end
+
+end
+
+close(writer);
+
+fprintf('\nVideo successfully created:\n%s\n', outputVideo);

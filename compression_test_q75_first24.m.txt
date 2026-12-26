@@ -1,0 +1,234 @@
+
+clc;
+clear;
+close all;
+
+fprintf('\n==========================================================\n');
+fprintf(' H.264 COMPRESSION PILOT - FIRST 24 ENCRYPTED FRAMES\n');
+fprintf('==========================================================\n');
+
+%% STEP 1: PROJECT PATHS
+projectFolder = fileparts(mfilename('fullpath'));
+originalFrameFolder = fullfile(projectFolder, 'extracted_frames');
+encryptedFrameFolder = fullfile(projectFolder, ...
+    'full_video_encryption_v2_results', 'encrypted_frames');
+maskFolder = fullfile(projectFolder, ...
+    'yolo_segmentation_results', 'privacy_masks');
+
+outputFolder = fullfile(projectFolder, 'compression_test_results');
+decodedFolder = fullfile(outputFolder, 'decoded_encrypted_frames_q75');
+
+if ~isfolder(encryptedFrameFolder) || ~isfolder(maskFolder) || ...
+        ~isfolder(originalFrameFolder)
+    error('One or more required input folders are missing.');
+end
+if ~isfolder(outputFolder), mkdir(outputFolder); end
+if ~isfolder(decodedFolder), mkdir(decodedFolder); end
+
+%% STEP 2: PILOT TEST SETTINGS
+testFrameCount = 24;       % 24 frames = approximately 1 second at 24 FPS
+outputFPS = 24;
+videoQuality = 75;         % MATLAB VideoWriter quality, NOT H.264 QP
+
+mp4Path = fullfile(outputFolder, 'encrypted_first24_quality75.mp4');
+
+encryptedFiles = dir(fullfile(encryptedFrameFolder, 'encrypted_frame_*.png'));
+maskFiles = dir(fullfile(maskFolder, 'mask_*.png'));
+originalFiles = dir(fullfile(originalFrameFolder, 'frame_*.png'));
+
+[~, order] = sort({encryptedFiles.name}); encryptedFiles = encryptedFiles(order);
+[~, order] = sort({maskFiles.name}); maskFiles = maskFiles(order);
+[~, order] = sort({originalFiles.name}); originalFiles = originalFiles(order);
+
+if numel(encryptedFiles) < testFrameCount || ...
+        numel(maskFiles) < testFrameCount || numel(originalFiles) < testFrameCount
+    error('At least %d matching frames, masks and original frames are required.', ...
+        testFrameCount);
+end
+
+fprintf('Encrypted frames available: %d\n', numel(encryptedFiles));
+fprintf('Masks available: %d\n', numel(maskFiles));
+fprintf('Pilot frames: %d\n', testFrameCount);
+fprintf('Frame rate: %.2f FPS\n', outputFPS);
+fprintf('VideoWriter quality: %d/100 (not QP)\n', videoQuality);
+
+%% STEP 3: ENCODE THE ENCRYPTED PNG FRAMES TO MP4
+writer = VideoWriter(mp4Path, 'MPEG-4');
+writer.FrameRate = outputFPS;
+writer.Quality = videoQuality;
+open(writer);
+
+for n = 1:testFrameCount
+    frameName = sprintf('encrypted_frame_%04d.png', n);
+    framePath = fullfile(encryptedFrameFolder, frameName);
+    if ~isfile(framePath)
+        close(writer);
+        error('Missing encrypted input frame: %s', framePath);
+    end
+
+    frame = imread(framePath);
+    if ndims(frame) ~= 3 || size(frame,3) ~= 3
+        close(writer);
+        error('Expected RGB image at frame %d.', n);
+    end
+    writeVideo(writer, frame);
+
+    if mod(n, 6) == 0 || n == 1 || n == testFrameCount
+        fprintf('Encoded frame %d of %d\n', n, testFrameCount);
+    end
+end
+close(writer);
+
+if ~isfile(mp4Path)
+    error('MP4 file was not created.');
+end
+
+%% STEP 4: DECODE MP4 AND MEASURE COMPRESSION CHANGES
+reader = VideoReader(mp4Path);
+
+protectedMSE = zeros(testFrameCount,1);
+protectedPSNR = zeros(testFrameCount,1);
+backgroundMSE = zeros(testFrameCount,1);
+backgroundPSNR = zeros(testFrameCount,1);
+fullFrameMSE = zeros(testFrameCount,1);
+fullFramePSNR = zeros(testFrameCount,1);
+protectedPercentage = zeros(testFrameCount,1);
+decodedCount = 0;
+
+previewOriginalEncrypted = [];
+previewDecoded = [];
+
+while hasFrame(reader) && decodedCount < testFrameCount
+    decodedCount = decodedCount + 1;
+    decodedFrame = readFrame(reader);
+
+    encryptedName = sprintf('encrypted_frame_%04d.png', decodedCount);
+    maskName = sprintf('mask_%04d.png', decodedCount);
+    encryptedFrame = imread(fullfile(encryptedFrameFolder, encryptedName));
+    maskImage = imread(fullfile(maskFolder, maskName));
+
+    if ndims(maskImage) == 3
+        maskImage = rgb2gray(maskImage);
+    end
+    privacyMask = maskImage > 0;
+
+    if ~isequal(size(decodedFrame), size(encryptedFrame))
+        error('Decoded and source encrypted frame sizes differ at frame %d.', ...
+            decodedCount);
+    end
+
+    rgbMask = repmat(privacyMask, [1 1 3]);
+    backgroundRGBMask = ~rgbMask;
+    protectedPercentage(decodedCount) = ...
+        100 * nnz(privacyMask) / numel(privacyMask);
+
+    % Error caused by H.264 encoding/decoding, measured against lossless PNG.
+    protectedError = double(encryptedFrame(rgbMask)) - ...
+        double(decodedFrame(rgbMask));
+    backgroundError = double(encryptedFrame(backgroundRGBMask)) - ...
+        double(decodedFrame(backgroundRGBMask));
+    fullError = double(encryptedFrame(:)) - double(decodedFrame(:));
+
+    protectedMSE(decodedCount) = mean(protectedError.^2);
+    backgroundMSE(decodedCount) = mean(backgroundError.^2);
+    fullFrameMSE(decodedCount) = mean(fullError.^2);
+
+    protectedPSNR(decodedCount) = mseToPSNR(protectedMSE(decodedCount));
+    backgroundPSNR(decodedCount) = mseToPSNR(backgroundMSE(decodedCount));
+    fullFramePSNR(decodedCount) = mseToPSNR(fullFrameMSE(decodedCount));
+
+    decodedName = sprintf('decoded_encrypted_frame_%04d.png', decodedCount);
+    imwrite(decodedFrame, fullfile(decodedFolder, decodedName));
+
+    if decodedCount == 1
+        previewOriginalEncrypted = encryptedFrame;
+        previewDecoded = decodedFrame;
+    end
+
+    if mod(decodedCount, 6) == 0 || decodedCount == 1 || ...
+            decodedCount == testFrameCount
+        fprintf('Decoded frame %d of %d | protected PSNR: %.3f dB\n', ...
+            decodedCount, testFrameCount, protectedPSNR(decodedCount));
+    end
+end
+
+if decodedCount ~= testFrameCount
+    error('Expected %d decoded frames, but VideoReader returned %d.', ...
+        testFrameCount, decodedCount);
+end
+
+%% STEP 5: SAVE PER-FRAME CSV
+FrameNumber = (1:testFrameCount)';
+summaryTable = table(FrameNumber, protectedPercentage, ...
+    protectedMSE, protectedPSNR, backgroundMSE, backgroundPSNR, ...
+    fullFrameMSE, fullFramePSNR, ...
+    'VariableNames', {'FrameNumber','ProtectedAreaPercent', ...
+    'ProtectedRegionMSE','ProtectedRegionPSNR_dB', ...
+    'BackgroundMSE','BackgroundPSNR_dB', ...
+    'FullFrameMSE','FullFramePSNR_dB'});
+
+csvPath = fullfile(outputFolder, 'compression_q75_first24_summary.csv');
+writetable(summaryTable, csvPath);
+
+%% STEP 6: SAVE VISUAL PREVIEW
+fig = figure('Visible','off','Position',[100 100 1500 500]);
+subplot(1,3,1); imshow(previewOriginalEncrypted);
+title('Lossless Encrypted PNG');
+subplot(1,3,2); imshow(previewDecoded);
+title('Decoded H.264 MP4 Frame');
+subplot(1,3,3); imshow(imabsdiff(previewOriginalEncrypted, previewDecoded), []);
+title('Absolute Compression Difference');
+exportgraphics(fig, fullfile(outputFolder, 'compression_q75_preview.png'), ...
+    'Resolution', 160);
+close(fig);
+
+%% STEP 7: SAVE TEXT SUMMARY
+fileInfo = dir(mp4Path);
+summaryPath = fullfile(outputFolder, 'compression_q75_first24_summary.txt');
+fid = fopen(summaryPath, 'w');
+if fid ~= -1
+    fprintf(fid, 'H.264 COMPRESSION PILOT SUMMARY\n');
+    fprintf(fid, 'Frames encoded and decoded: %d\n', decodedCount);
+    fprintf(fid, 'Resolution: %d x %d\n', size(previewDecoded,2), size(previewDecoded,1));
+    fprintf(fid, 'Frame rate: %.2f FPS\n', reader.FrameRate);
+    fprintf(fid, 'VideoWriter Quality: %d/100\n', videoQuality);
+    fprintf(fid, 'NOTE: VideoWriter Quality is not the H.264 QP value.\n\n');
+    fprintf(fid, 'Average protected-region MSE: %.8f\n', mean(protectedMSE));
+    fprintf(fid, 'Average protected-region PSNR: %.4f dB\n', mean(protectedPSNR));
+    fprintf(fid, 'Average background MSE: %.8f\n', mean(backgroundMSE));
+    fprintf(fid, 'Average background PSNR: %.4f dB\n', mean(backgroundPSNR));
+    fprintf(fid, 'Average full-frame MSE: %.8f\n', mean(fullFrameMSE));
+    fprintf(fid, 'Average full-frame PSNR: %.4f dB\n', mean(fullFramePSNR));
+    fprintf(fid, 'MP4 file size: %.4f MB\n', fileInfo.bytes/(1024^2));
+    fprintf(fid, '\nDecoded encrypted RGB frames saved to:\n%s\n', decodedFolder);
+    fclose(fid);
+end
+
+%% STEP 8: DISPLAY RESULTS
+fprintf('\n==========================================================\n');
+fprintf(' H.264 COMPRESSION PILOT COMPLETED\n');
+fprintf('==========================================================\n');
+fprintf('Frames encoded: %d\n', testFrameCount);
+fprintf('Frames decoded: %d\n', decodedCount);
+fprintf('VideoWriter quality: %d/100 (not QP)\n', videoQuality);
+fprintf('Average protected-region MSE: %.8f\n', mean(protectedMSE));
+fprintf('Average protected-region PSNR: %.4f dB\n', mean(protectedPSNR));
+fprintf('Average background MSE: %.8f\n', mean(backgroundMSE));
+fprintf('Average background PSNR: %.4f dB\n', mean(backgroundPSNR));
+fprintf('Average full-frame PSNR: %.4f dB\n', mean(fullFramePSNR));
+fprintf('MP4 size: %.2f MB\n', fileInfo.bytes/(1024^2));
+fprintf('MP4 saved: %s\n', mp4Path);
+fprintf('Decoded frames saved: %s\n', decodedFolder);
+fprintf('CSV saved: %s\n', csvPath);
+fprintf('\nNEXT: Use the decoded MP4 RGB frames as the input to the\n');
+fprintf('post-compression decryption test. Do not use lossless Y sidecars.\n');
+fprintf('==========================================================\n');
+
+%% LOCAL FUNCTION
+function value = mseToPSNR(mseValue)
+    if mseValue == 0
+        value = Inf;
+    else
+        value = 10 * log10((255^2) / mseValue);
+    end
+end

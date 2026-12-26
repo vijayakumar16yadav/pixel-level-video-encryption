@@ -1,0 +1,372 @@
+%% FULL VIDEO PIXEL-LEVEL ENCRYPTION
+% Project: Pixel-Level Video Encryption for Privacy Protection
+% Method: Four-stage / quadruple luminance transformation
+% Privacy regions: YOLO26 instance-segmentation combined masks
+% Tracking: ByteTrack (the current test video contains one tracked person)
+%
+% IMPORTANT:
+% - This is an academic MATLAB implementation of the paper's pixel
+%   transformation, not a production-certified cryptographic system.
+% - The secret parameters are saved OUTSIDE the public project folder.
+% - Keep the private key MAT-file safe. Decryption cannot be performed
+%   without it.
+% - Encrypted PNG frames are retained so decryption can be tested without
+%   introducing MP4 compression errors.
+
+clc;
+clear;
+close all;
+
+fprintf('\n==========================================================\n');
+fprintf(' FULL VIDEO PIXEL-LEVEL ENCRYPTION\n');
+fprintf('==========================================================\n');
+
+%% STEP 1: PROJECT PATHS
+
+projectFolder = fileparts(mfilename('fullpath'));
+frameFolder = fullfile(projectFolder, 'extracted_frames');
+maskFolder = fullfile(projectFolder, ...
+    'yolo_segmentation_results', 'privacy_masks');
+
+outputFolder = fullfile(projectFolder, 'full_video_encryption_results');
+encryptedFrameFolder = fullfile(outputFolder, 'encrypted_frames');
+previewFolder = fullfile(outputFolder, 'previews');
+
+% Keep encryption keys outside the public GitHub project folder.
+projectParent = fileparts(projectFolder);
+privateKeyFolder = fullfile(projectParent, 'VideoEncryption_PrivateKeys');
+privateKeyFile = fullfile(privateKeyFolder, ...
+    'video_encryption_keys.mat');
+
+if ~isfolder(frameFolder)
+    error('Extracted frame folder not found: %s', frameFolder);
+end
+
+if ~isfolder(maskFolder)
+    error('YOLO privacy-mask folder not found: %s', maskFolder);
+end
+
+if ~isfolder(outputFolder)
+    mkdir(outputFolder);
+end
+if ~isfolder(encryptedFrameFolder)
+    mkdir(encryptedFrameFolder);
+end
+if ~isfolder(previewFolder)
+    mkdir(previewFolder);
+end
+if ~isfolder(privateKeyFolder)
+    mkdir(privateKeyFolder);
+end
+
+%% STEP 2: FIND AND MATCH ALL FRAMES AND MASKS
+
+frameFiles = dir(fullfile(frameFolder, 'frame_*.png'));
+maskFiles = dir(fullfile(maskFolder, 'mask_*.png'));
+
+[~, frameOrder] = sort({frameFiles.name});
+frameFiles = frameFiles(frameOrder);
+[~, maskOrder] = sort({maskFiles.name});
+maskFiles = maskFiles(maskOrder);
+
+frameCount = numel(frameFiles);
+
+if frameCount == 0
+    error('No extracted frame_*.png files were found.');
+end
+
+if numel(maskFiles) ~= frameCount
+    error(['Frame/mask count mismatch. Frames: %d, masks: %d. ' ...
+        'Run YOLO segmentation again before encryption.'], ...
+        frameCount, numel(maskFiles));
+end
+
+% Check exact file pairing: frame_0001.png <-> mask_0001.png.
+for n = 1:frameCount
+    expectedMaskName = sprintf('mask_%04d.png', n);
+    if ~strcmp(maskFiles(n).name, expectedMaskName)
+        error('Unexpected mask ordering at frame %d: %s', ...
+            n, maskFiles(n).name);
+    end
+end
+
+firstFrame = imread(fullfile(frameFolder, frameFiles(1).name));
+[frameHeight, frameWidth, numberOfChannels] = size(firstFrame);
+
+if numberOfChannels ~= 3
+    error('Expected RGB frames with three channels.');
+end
+
+fprintf('Frames found: %d\n', frameCount);
+fprintf('Frame resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('Privacy masks found: %d\n', numel(maskFiles));
+fprintf('Encryption method: Four-stage luminance transformation\n');
+
+%% STEP 3: INITIALIZE KEY STORAGE AND RESULT ARRAYS
+
+% Each frame receives four groups of five odd-valued parameters.
+% Dimensions: frame x encryption-stage x parameter.
+secretKeysByFrame = zeros(frameCount, 4, 5, 'uint8');
+
+protectedPixelCount = zeros(frameCount, 1);
+protectedPercentage = zeros(frameCount, 1);
+encryptionMSE = zeros(frameCount, 1);
+encryptionPSNR = zeros(frameCount, 1);
+frameProcessingTime = zeros(frameCount, 1);
+backgroundPreserved = false(frameCount, 1);
+
+% Keep only the first, middle, and last frames for a compact preview.
+previewFrameNumbers = unique([1, ceil(frameCount/2), frameCount]);
+previewOriginal = cell(numel(previewFrameNumbers), 1);
+previewEncrypted = cell(numel(previewFrameNumbers), 1);
+
+rng('shuffle');
+videoTimer = tic;
+
+%% STEP 4: PROCESS EVERY FRAME
+
+for frameNumber = 1:frameCount
+
+    frameTimer = tic;
+
+    % Read original RGB frame.
+    framePath = fullfile(frameFolder, frameFiles(frameNumber).name);
+    originalFrame = imread(framePath);
+
+    if ~isequal(size(originalFrame), [frameHeight, frameWidth, 3])
+        error('Unexpected frame dimensions at %s.', frameFiles(frameNumber).name);
+    end
+
+    % Read matching YOLO combined privacy mask.
+    maskPath = fullfile(maskFolder, maskFiles(frameNumber).name);
+    maskImage = imread(maskPath);
+
+    if ndims(maskImage) == 3
+        maskImage = rgb2gray(maskImage);
+    end
+
+    if ~isequal(size(maskImage), [frameHeight, frameWidth])
+        error('Frame/mask dimensions do not match at frame %d.', frameNumber);
+    end
+
+    % White (255) = protected person pixels; black (0) = background.
+    privacyMask = maskImage > 0;
+    maskIndices = find(privacyMask);
+
+    protectedPixelCount(frameNumber) = numel(maskIndices);
+    protectedPercentage(frameNumber) = ...
+        100 * numel(maskIndices) / numel(privacyMask);
+
+    % Convert original RGB frame to YCbCr.
+    ycbcrFrame = rgb2ycbcr(originalFrame);
+    originalY = ycbcrFrame(:,:,1);
+    encryptedY = originalY;
+
+    % Generate four independent groups of five odd parameters for this frame.
+    % Values are odd integers in the range 1..255.
+    currentKeys = uint8(randi([0, 127], 4, 5) * 2 + 1);
+    secretKeysByFrame(frameNumber,:,:) = reshape(currentKeys, [1, 4, 5]);
+
+    % Only calculate key-mask values at protected pixel coordinates.
+    % Paper coordinates are zero-based; MATLAB coordinates are one-based.
+    if ~isempty(maskIndices)
+        [pixelRows, pixelCols] = ind2sub( ...
+            [frameHeight, frameWidth], maskIndices);
+        pixelRows = double(pixelRows) - 1;
+        pixelCols = double(pixelCols) - 1;
+
+        pixelValues = double(originalY(maskIndices));
+
+        % Apply the four successive modular-subtraction stages.
+        for stage = 1:4
+            k1 = double(currentKeys(stage, 1));
+            k2 = double(currentKeys(stage, 2));
+            k3 = double(currentKeys(stage, 3));
+            k4 = double(currentKeys(stage, 4));
+            k5 = double(currentKeys(stage, 5));
+
+            X = mod(k2 .* pixelRows - k3, 256);
+            Y = mod(k4 .* pixelCols - k5, 256);
+
+            keyValues = mod(k1 .* ...
+                (mod(X.^2, 256) + mod(Y.^2, 256)), 256);
+
+            pixelValues = mod(keyValues - pixelValues, 256);
+        end
+
+        encryptedY(maskIndices) = uint8(pixelValues);
+    end
+
+    % Convert encrypted YCbCr back to RGB.
+    encryptedYCbCr = ycbcrFrame;
+    encryptedYCbCr(:,:,1) = encryptedY;
+    convertedEncrypted = ycbcr2rgb(encryptedYCbCr);
+
+    % Preserve original RGB pixels outside the privacy mask exactly.
+    encryptedFrame = originalFrame;
+    rgbMask = repmat(privacyMask, [1, 1, 3]);
+    encryptedFrame(rgbMask) = convertedEncrypted(rgbMask);
+
+    % Measure distortion only within protected RGB pixels.
+    if any(rgbMask(:))
+        originalProtected = double(originalFrame(rgbMask));
+        encryptedProtected = double(encryptedFrame(rgbMask));
+        protectedError = originalProtected - encryptedProtected;
+        currentMSE = mean(protectedError.^2);
+    else
+        % An empty privacy mask means no pixels were encrypted.
+        currentMSE = 0;
+    end
+    encryptionMSE(frameNumber) = currentMSE;
+
+    if currentMSE == 0
+        encryptionPSNR(frameNumber) = Inf;
+    else
+        encryptionPSNR(frameNumber) = ...
+            10 * log10((255^2) / currentMSE);
+    end
+
+    % Verify that all background RGB values remain unchanged.
+    backgroundMaskRGB = ~rgbMask;
+    backgroundPreserved(frameNumber) = isequal( ...
+        originalFrame(backgroundMaskRGB), ...
+        encryptedFrame(backgroundMaskRGB));
+
+    % Save encrypted frame as lossless PNG for subsequent decryption.
+    encryptedName = sprintf('encrypted_frame_%04d.png', frameNumber);
+    imwrite(encryptedFrame, fullfile(encryptedFrameFolder, encryptedName));
+
+    % Store selected frames for the preview image.
+    previewPosition = find(previewFrameNumbers == frameNumber, 1);
+    if ~isempty(previewPosition)
+        previewOriginal{previewPosition} = originalFrame;
+        previewEncrypted{previewPosition} = encryptedFrame;
+    end
+
+    frameProcessingTime(frameNumber) = toc(frameTimer);
+
+    if mod(frameNumber, 25) == 0 || frameNumber == 1 || frameNumber == frameCount
+        fprintf(['Processed frame %d of %d | protected: %.2f%% ' ...
+            '| time: %.3f s\n'], ...
+            frameNumber, frameCount, ...
+            protectedPercentage(frameNumber), ...
+            frameProcessingTime(frameNumber));
+    end
+end
+
+%% STEP 5: SAVE PRIVATE KEY MATERIAL OUTSIDE THE PROJECT
+
+keyAlgorithm = 'Four-stage modular subtraction on Y channel';
+keyGenerationNote = ['Four groups of five odd parameters per frame. ' ...
+    'These MATLAB-generated parameters are for this academic prototype.'];
+
+save(privateKeyFile, ...
+    'secretKeysByFrame', 'frameCount', ...
+    'frameHeight', 'frameWidth', ...
+    'keyAlgorithm', 'keyGenerationNote');
+
+%% STEP 6: SAVE PER-FRAME NUMERICAL SUMMARY
+
+FrameNumber = (1:frameCount)';
+FrameFile = string({frameFiles.name})';
+MaskFile = string({maskFiles.name})';
+
+summaryTable = table( ...
+    FrameNumber, FrameFile, MaskFile, ...
+    protectedPixelCount, protectedPercentage, ...
+    encryptionMSE, encryptionPSNR, ...
+    frameProcessingTime, backgroundPreserved, ...
+    'VariableNames', { ...
+    'FrameNumber', 'FrameFile', 'MaskFile', ...
+    'ProtectedPixelCount', 'ProtectedPercentage', ...
+    'ProtectedRegionMSE', 'ProtectedRegionPSNR_dB', ...
+    'ProcessingTimeSeconds', 'BackgroundPreserved'});
+
+summaryPath = fullfile(outputFolder, 'encryption_summary.csv');
+writetable(summaryTable, summaryPath);
+
+%% STEP 7: SAVE FIRST, MIDDLE, AND LAST FRAME PREVIEWS
+
+previewFigure = figure('Visible', 'off', ...
+    'Name', 'Full Video Encryption Preview', ...
+    'Position', [100, 100, 1500, 850]);
+
+layout = tiledlayout(numel(previewFrameNumbers), 2, ...
+    'TileSpacing', 'compact', 'Padding', 'compact');
+
+for p = 1:numel(previewFrameNumbers)
+    nexttile;
+    imshow(previewOriginal{p});
+    title(sprintf('Original - Frame %04d', previewFrameNumbers(p)));
+
+    nexttile;
+    imshow(previewEncrypted{p});
+    title(sprintf('Encrypted - Frame %04d', previewFrameNumbers(p)));
+end
+
+sgtitle(layout, 'YOLO-Masked Four-Stage Pixel-Level Encryption');
+exportgraphics(previewFigure, ...
+    fullfile(previewFolder, 'encryption_preview.png'), ...
+    'Resolution', 160);
+close(previewFigure);
+
+%% STEP 8: SAVE PARAMETERS AND RUN SUMMARY
+
+totalProcessingTime = toc(videoTimer);
+averageFrameTime = mean(frameProcessingTime);
+approximateFPS = 1 / averageFrameTime;
+framesWithMask = nnz(protectedPixelCount > 0);
+allBackgroundPreserved = all(backgroundPreserved);
+
+parameterPath = fullfile(outputFolder, ...
+    'encryption_parameters_and_summary.txt');
+fid = fopen(parameterPath, 'w');
+if fid == -1
+    warning('Could not write parameter summary file.');
+else
+    fprintf(fid, 'PIXEL-LEVEL VIDEO ENCRYPTION SUMMARY\n');
+    fprintf(fid, '====================================\n');
+    fprintf(fid, 'Frames processed: %d\n', frameCount);
+    fprintf(fid, 'Frame resolution: %d x %d\n', frameWidth, frameHeight);
+    fprintf(fid, 'Encryption stages: 4\n');
+    fprintf(fid, 'Feature/model mask source: YOLO26n-seg + ByteTrack\n');
+    fprintf(fid, 'Encryption channel: Y (luminance) in YCbCr\n');
+    fprintf(fid, 'Key parameters per frame: 4 groups x 5 odd values\n');
+    fprintf(fid, 'Key parameter range: 1..255 (odd integers)\n');
+    fprintf(fid, 'Frames with protected pixels: %d\n', framesWithMask);
+    fprintf(fid, 'Total processing time: %.6f seconds\n', totalProcessingTime);
+    fprintf(fid, 'Average frame processing time: %.6f seconds\n', averageFrameTime);
+    fprintf(fid, 'Approximate processing speed: %.4f FPS\n', approximateFPS);
+    fprintf(fid, 'All backgrounds preserved exactly: %d\n', allBackgroundPreserved);
+    fprintf(fid, '\nPrivate key file (keep safe):\n%s\n', privateKeyFile);
+    fprintf(fid, '\nIMPORTANT LIMITATION:\n');
+    fprintf(fid, ['This is an academic implementation of the four-stage pixel ' ...
+        'transformation. It does not implement the complete ABE access-control ' ...
+        'system or establish security against cryptanalytic attacks.\n']);
+    fprintf(fid, ['The encrypted PNG frames are saved before MP4 encoding so ' ...
+        'that decryption can be tested without lossy video compression.\n']);
+    fclose(fid);
+end
+
+%% STEP 9: DISPLAY FINAL RESULTS
+
+fprintf('\n==========================================================\n');
+fprintf(' FULL VIDEO ENCRYPTION COMPLETED\n');
+fprintf('==========================================================\n');
+fprintf('Frames processed: %d\n', frameCount);
+fprintf('Frames with privacy pixels: %d\n', framesWithMask);
+fprintf('Frame resolution: %d x %d\n', frameWidth, frameHeight);
+fprintf('Encryption stages: 4\n');
+fprintf('Total processing time: %.3f seconds\n', totalProcessingTime);
+fprintf('Average processing time per frame: %.4f seconds\n', ...
+    averageFrameTime);
+fprintf('Approximate processing speed: %.2f FPS\n', approximateFPS);
+fprintf('All backgrounds preserved exactly: %d\n', ...
+    allBackgroundPreserved);
+fprintf('\nEncrypted frames saved in:\n%s\n', encryptedFrameFolder);
+fprintf('\nSummary CSV:\n%s\n', summaryPath);
+fprintf('\nPreview image:\n%s\n', ...
+    fullfile(previewFolder, 'encryption_preview.png'));
+fprintf('\nPRIVATE KEY FILE - DO NOT UPLOAD TO GITHUB:\n%s\n', ...
+    privateKeyFile);
+fprintf('\n==========================================================\n');
